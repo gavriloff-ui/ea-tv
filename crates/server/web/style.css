@@ -223,6 +223,23 @@ th.sortable[data-dir="desc"]::after { content: " ↓"; }
 }
 .modal[hidden] { display: none; }
 .modal-box { position: relative; max-width: min(90vw, 1100px); }
+
+/* Модальное окно подтверждения (замена нативному confirm(), который
+   браузер может блокировать настройкой «не показывать диалоги»). */
+.confirm-layer { z-index: 120; }
+.confirm-box {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px 24px;
+  width: min(92vw, 420px);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+.confirm-text { font-size: 15px; line-height: 1.45; margin-bottom: 18px; overflow-wrap: anywhere; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.confirm-actions button { min-width: 96px; }
+#confirm-yes { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
+#confirm-yes:hover { filter: brightness(1.1); border-color: var(--red); }
 .modal-box video { display: block; max-width: 100%; max-height: 85vh; border-radius: 8px; background: #000; }
 .modal-box button {
   position: absolute;

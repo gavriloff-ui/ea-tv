@@ -353,7 +353,7 @@ function renderMedia(force = false) {
     del.className = "icon danger";
     del.textContent = "Удалить";
     del.addEventListener("click", async () => {
-      if (!confirm(`Удалить «${m.filename}»?`)) return;
+      if (!(await askConfirm(`Удалить «${m.filename}»?`))) return;
       try {
         await api(`/api/media/${m.id}`, { method: "DELETE" });
         mediaSel.delete(m.id);
@@ -408,7 +408,7 @@ $("#media-check-all").addEventListener("change", (ev) => {
 $("#media-del-selected").addEventListener("click", async () => {
   const ids = [...mediaSel];
   if (!ids.length) return;
-  if (!confirm(`Удалить выбранные ролики (${ids.length})?`)) return;
+  if (!(await askConfirm(`Удалить выбранные ролики (${ids.length})?`))) return;
   let ok = 0;
   const errors = [];
   for (const id of ids) {
@@ -423,6 +423,33 @@ $("#media-del-selected").addEventListener("click", async () => {
   if (errors.length) toast(`Удалено ${ok}, не удалено: ${errors.length} (${errors[0]})`, true);
   else toast(`Удалено роликов: ${ok}`);
   refreshMedia();
+});
+
+// ---------- подтверждение действий ----------
+// Нативный confirm() браузер может блокировать (настройка «не показывать
+// дополнительные диалоги» — тогда он сразу возвращает false), поэтому
+// используем собственное модальное окно из разметки панели.
+
+let confirmResolve = null;
+
+function askConfirm(text) {
+  $("#confirm-text").textContent = text;
+  $("#confirm-modal").hidden = false;
+  $("#confirm-yes").focus();
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+
+function closeConfirm(result) {
+  $("#confirm-modal").hidden = true;
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  if (resolve) resolve(result);
+}
+
+$("#confirm-yes").addEventListener("click", () => closeConfirm(true));
+$("#confirm-no").addEventListener("click", () => closeConfirm(false));
+$("#confirm-modal").addEventListener("click", (ev) => {
+  if (ev.target === $("#confirm-modal")) closeConfirm(false);
 });
 
 // ---------- просмотр видео ----------
@@ -447,7 +474,9 @@ $("#video-modal").addEventListener("click", (ev) => {
   if (ev.target === $("#video-modal")) closeVideo();
 });
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && !$("#video-modal").hidden) closeVideo();
+  if (ev.key !== "Escape") return;
+  if (!$("#confirm-modal").hidden) { closeConfirm(false); return; }
+  if (!$("#video-modal").hidden) closeVideo();
 });
 
 // ---------- очередь загрузки ----------
@@ -832,7 +861,7 @@ $("#pl-save").addEventListener("click", async () => {
 
 $("#pl-delete").addEventListener("click", async () => {
   if (!currentPl) return;
-  if (!confirm(`Удалить плейлист «${currentPl.playlist.name}»?`)) return;
+  if (!(await askConfirm(`Удалить плейлист «${currentPl.playlist.name}»?`))) return;
   try {
     await api(`/api/playlists/${currentPl.playlist.id}`, { method: "DELETE" });
     toast("Плейлист удалён");
