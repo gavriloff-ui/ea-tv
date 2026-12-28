@@ -260,47 +260,183 @@ async function renameDevice(td, d) {
 
 // ---------- библиотека ----------
 
+let mediaSort = { key: "id", dir: 1 }; // dir: 1 — по возрастанию
+let mediaSel = new Set();              // выбранные id для массового удаления
+
 async function refreshMedia() {
   try {
     media = await api("/api/media");
     connState(true);
-    const body = $("#media-body");
-    body.innerHTML = "";
-    if (!media.length) {
-      body.innerHTML = '<tr><td colspan="6" class="hint">Библиотека пуста — загрузите mp4-ролик.</td></tr>';
-      return;
-    }
-    for (const m of media) {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `
-        <td>${m.id}</td>
-        <td></td>
-        <td>${fmtSize(m.size)}</td>
-        <td>${fmtDur(m.duration)}</td>
-        <td>${fmtTime(m.uploaded_at)}</td>
-        <td></td>`;
-      tr.children[1].textContent = m.filename;
-
-      const del = document.createElement("button");
-      del.className = "icon danger";
-      del.textContent = "Удалить";
-      del.addEventListener("click", async () => {
-        if (!confirm(`Удалить «${m.filename}»?`)) return;
-        try {
-          await api(`/api/media/${m.id}`, { method: "DELETE" });
-          toast("Медиа удалено");
-          refreshMedia();
-        } catch (e) {
-          toast(e.message, true);
-        }
-      });
-      tr.children[5].appendChild(del);
-      body.appendChild(tr);
-    }
   } catch {
     connState(false);
+    return;
   }
+  renderMedia();
 }
+
+function sortedMedia() {
+  const { key, dir } = mediaSort;
+  const arr = [...media];
+  arr.sort((a, b) => {
+    let va = a[key];
+    let vb = b[key];
+    if (key === "duration") { va = va ?? -1; vb = vb ?? -1; }
+    if (key === "uploaded_at") { va = va || ""; vb = vb || ""; }
+    let cmp;
+    if (typeof va === "number" && typeof vb === "number") cmp = va - vb;
+    else cmp = String(va).localeCompare(String(vb), "ru");
+    return cmp * dir;
+  });
+  return arr;
+}
+
+function renderMedia() {
+  // Индикаторы сортировки в заголовках.
+  document.querySelectorAll("#tab-media th.sortable").forEach((th) => {
+    const on = th.dataset.key === mediaSort.key;
+    th.classList.toggle("sorted", on);
+    th.dataset.dir = on ? (mediaSort.dir > 0 ? "asc" : "desc") : "";
+  });
+
+  const body = $("#media-body");
+  body.innerHTML = "";
+  if (!media.length) {
+    body.innerHTML = '<tr><td colspan="7" class="hint">Библиотека пуста — загрузите mp4-ролик.</td></tr>';
+  }
+  for (const m of sortedMedia()) {
+    const tr = document.createElement("tr");
+
+    const chk = document.createElement("td");
+    chk.className = "chk-col";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = mediaSel.has(m.id);
+    cb.addEventListener("change", () => {
+      if (cb.checked) mediaSel.add(m.id); else mediaSel.delete(m.id);
+      updateSelUi();
+    });
+    chk.appendChild(cb);
+
+    const size = document.createElement("td");
+    size.textContent = fmtSize(m.size);
+    const dur = document.createElement("td");
+    dur.textContent = fmtDur(m.duration);
+    const up = document.createElement("td");
+    up.textContent = fmtTime(m.uploaded_at);
+
+    const idCell = document.createElement("td");
+    idCell.textContent = m.id;
+    const name = document.createElement("td");
+    name.textContent = m.filename;
+    name.title = m.filename;
+
+    const acts = document.createElement("td");
+    acts.className = "remote";
+    const play = document.createElement("button");
+    play.className = "icon";
+    play.textContent = "▶";
+    play.title = "Просмотр";
+    play.addEventListener("click", () => openVideo(m));
+    const del = document.createElement("button");
+    del.className = "icon danger";
+    del.textContent = "Удалить";
+    del.addEventListener("click", async () => {
+      if (!confirm(`Удалить «${m.filename}»?`)) return;
+      try {
+        await api(`/api/media/${m.id}`, { method: "DELETE" });
+        mediaSel.delete(m.id);
+        toast("Медиа удалено");
+        refreshMedia();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+    acts.append(play, del);
+
+    tr.append(chk, idCell, name, size, dur, up, acts);
+    body.appendChild(tr);
+  }
+
+  renderMediaStats();
+  updateSelUi();
+}
+
+function renderMediaStats() {
+  const stats = $("#media-stats");
+  if (!media.length) { stats.hidden = true; return; }
+  const totalSize = media.reduce((a, m) => a + (m.size || 0), 0);
+  const totalDur = media.reduce((a, m) => a + (m.duration || 0), 0);
+  stats.hidden = false;
+  stats.textContent = `Всего роликов: ${media.length} · объём: ${fmtSize(totalSize)} · суммарная длительность: ${fmtDur(totalDur)}`;
+}
+
+function updateSelUi() {
+  const n = mediaSel.size;
+  $("#media-del-selected").hidden = n === 0;
+  $("#media-del-selected").textContent = n ? `Удалить выбранные (${n})` : "Удалить выбранные";
+  const all = $("#media-check-all");
+  all.checked = n > 0 && n === media.length;
+}
+
+// Сортировка по клику на заголовок.
+document.querySelectorAll("#tab-media th.sortable").forEach((th) => {
+  th.addEventListener("click", () => {
+    const key = th.dataset.key;
+    if (mediaSort.key === key) mediaSort.dir *= -1;
+    else mediaSort = { key, dir: 1 };
+    renderMedia();
+  });
+});
+
+$("#media-check-all").addEventListener("change", (ev) => {
+  mediaSel = ev.target.checked ? new Set(media.map((m) => m.id)) : new Set();
+  renderMedia();
+});
+
+$("#media-del-selected").addEventListener("click", async () => {
+  const ids = [...mediaSel];
+  if (!ids.length) return;
+  if (!confirm(`Удалить выбранные ролики (${ids.length})?`)) return;
+  let ok = 0;
+  const errors = [];
+  for (const id of ids) {
+    try {
+      await api(`/api/media/${id}`, { method: "DELETE" });
+      ok++;
+      mediaSel.delete(id);
+    } catch (e) {
+      errors.push(e.message);
+    }
+  }
+  if (errors.length) toast(`Удалено ${ok}, не удалено: ${errors.length} (${errors[0]})`, true);
+  else toast(`Удалено роликов: ${ok}`);
+  refreshMedia();
+});
+
+// ---------- просмотр видео ----------
+
+function openVideo(m) {
+  const v = $("#video-player");
+  $("#video-modal").hidden = false;
+  v.src = `/media/${m.id}/file`;
+  v.play().catch(() => {});
+}
+
+function closeVideo() {
+  const v = $("#video-player");
+  v.pause();
+  v.removeAttribute("src");
+  v.load();
+  $("#video-modal").hidden = true;
+}
+
+$("#video-close").addEventListener("click", closeVideo);
+$("#video-modal").addEventListener("click", (ev) => {
+  if (ev.target === $("#video-modal")) closeVideo();
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && !$("#video-modal").hidden) closeVideo();
+});
 
 // ---------- очередь загрузки ----------
 // Каждый выбранный файл показывается карточкой: миниатюра, имя, размер,
