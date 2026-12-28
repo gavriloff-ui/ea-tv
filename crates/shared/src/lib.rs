@@ -88,3 +88,27 @@ pub struct Heartbeat {
     pub current_media: Option<i64>,
     pub error: Option<String>,
 }
+
+/// Ожидающая выполнения команда (id нужен для ack).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingCommand {
+    pub id: i64,
+    pub command: PlayerCommand,
+}
+
+/// Ответ `GET /api/player/state`: активный плейлист + очередь команд.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerStateResponse {
+    /// Назначенный плейлист (None — плейлист не назначен).
+    pub playlist: Option<PlaylistDetail>,
+    pub commands: Vec<PendingCommand>,
+}
+
+/// Результат выполнения команды (`POST /api/player/ack`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckCommand {
+    pub device_id: String,
+    pub command_id: i64,
+    pub ok: bool,
+    pub error: Option<String>,
+}

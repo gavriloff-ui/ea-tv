@@ -1,9 +1,14 @@
-//! EA-TV player — плеер для ТВ: fullscreen-киоск, зацикленный mp4, запрет сна, автозапуск.
+//! EA-TV player — плеер для ТВ: fullscreen-киоск, очередь mp4, запрет сна, автозапуск.
 //!
 //! Использование:
-//!   player.exe [путь_к_mp4]        — играть видео (по умолчанию ищет config.json рядом с exe)
-//!   player.exe --autostart         — зарегистрировать автозапуск в реестре (HKCU Run)
-//!   player.exe --no-autostart      — убрать автозапуск
+//!   player.exe                                — сервер и очередь из config.json
+//!   player.exe [путь_к_mp4]                   — локальный режим (или серверный, см. config.json)
+//!   player.exe --server http://ip:8080        — синхронизация с сервером
+//!   player.exe --autostart [--server URL]     — зарегистрировать автозапуск (HKCU Run)
+//!   player.exe --no-autostart                 — убрать автозапуск
+//!
+//! config.json рядом с exe: {"server": "http://...", "video": "C:\\ads\\ad.mp4"}
+//! device_id генерируется при первом запуске и дописывается в config.json.
 //!
 //! Выход из киоска: Alt+F4 или Esc.
 
@@ -14,22 +19,35 @@ use std::os::windows::process::CommandExt;
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 use wry::WebViewBuilderExtWindows;
 
+mod sync;
+
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "EA-TV";
 
+/// События потока синхронизации в цикл окон.
+#[derive(Debug, Clone)]
+pub enum SyncEvent {
+    /// Готовая очередь роликов (из плейлиста сервера или кэша).
+    Queue(Vec<PathBuf>),
+    /// Локальный ролик из config.json (локальный режим).
+    LocalVideo(PathBuf),
+}
+
 struct App {
-    video: PathBuf,
+    /// Конфигурация для потока синхронизации (забирается в resumed).
+    cfg_for_thread: sync::Config,
+    /// Прокси потока синхронизации в цикл окон.
+    proxy: EventLoopProxy<SyncEvent>,
     window: Option<Window>,
-    #[allow(dead_code)]
     webview: Option<wry::WebView>,
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<SyncEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
             .with_title("EA-TV")
@@ -42,7 +60,13 @@ impl ApplicationHandler for App {
         // HTML пишем на диск и открываем по file:// — с data:-origin Chromium
         // запрещает <video src="file://..."> («Not allowed to load local resource»).
         let html_path = std::env::temp_dir().join("ea-tv-player.html");
-        std::fs::write(&html_path, player_html(&self.video)).expect("не удалось записать HTML");
+        let cfg = &self.cfg_for_thread;
+        let initial = match (&cfg.server, &cfg.video) {
+            // Сервер не задан — сразу показываем локальный ролик, если есть.
+            (None, Some(video)) if video.is_file() => Some(video.clone()),
+            _ => None,
+        };
+        std::fs::write(&html_path, player_html(initial.as_deref())).expect("не удалось записать HTML");
 
         let webview = wry::WebViewBuilder::new()
             .with_autoplay(true)
@@ -58,6 +82,10 @@ impl ApplicationHandler for App {
 
         window.set_visible(true);
         window.focus_window();
+
+        // Поток синхронизации шлёт очереди сюда же, в цикл окон.
+        sync::spawn(self.proxy.clone(), std::mem::take(&mut self.cfg_for_thread));
+
         self.window = Some(window);
         self.webview = Some(webview);
     }
@@ -85,6 +113,24 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: SyncEvent) {
+        let paths = match event {
+            SyncEvent::Queue(paths) => paths,
+            SyncEvent::LocalVideo(video) => vec![video],
+        };
+        if paths.is_empty() {
+            // Пустая очередь — не трогаем то, что уже играет.
+            return;
+        }
+        let urls: Vec<String> = paths.iter().map(|p| file_url(p)).collect();
+        let js = format!("setQueue({})", serde_json::to_string(&urls).unwrap_or_default());
+        if let Some(wv) = &self.webview {
+            if let Err(e) = wv.evaluate_script(&js) {
+                eprintln!("EA-TV: не удалось обновить очередь: {e}");
+            }
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -92,7 +138,7 @@ fn main() -> anyhow::Result<()> {
 
     match args.first().map(String::as_str) {
         Some("--autostart") => {
-            install_autostart(args.get(1))?;
+            install_autostart()?;
             println!("Автозапуск включён: {RUN_KEY}\\{RUN_VALUE}");
             return Ok(());
         }
@@ -104,8 +150,41 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    let video = resolve_video(args.first())?;
-    println!("EA-TV player: играю {}", video.display());
+    let mut cfg = sync::load_config();
+    // Аргументы переопределяют config.json; если что-то задано — сохраняем,
+    // чтобы автозапуск после перезагрузки работал без аргументов.
+    let mut changed = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--server" => {
+                if let Some(url) = args.get(i + 1) {
+                    if cfg.server.as_deref() != Some(url.as_str()) {
+                        cfg.server = Some(url.clone());
+                        changed = true;
+                    }
+                }
+                i += 1; // значение уже разобрано
+            }
+            a if !a.starts_with("--") => {
+                let path = PathBuf::from(a);
+                if cfg.video.as_deref() != Some(path.as_path()) {
+                    cfg.video = Some(path);
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if changed {
+        sync::save_config(&cfg);
+    }
+    if let Some(server) = &cfg.server {
+        println!("EA-TV player: сервер {server}, устройство {}", cfg.device_id.as_deref().unwrap_or("?"));
+    } else if let Some(video) = &cfg.video {
+        println!("EA-TV player: локальный режим, играю {}", video.display());
+    }
 
     // Запрет сна и гашения экрана, пока процесс жив.
     unsafe {
@@ -116,9 +195,10 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::<SyncEvent>::with_user_event().build()?;
     let mut app = App {
-        video,
+        cfg_for_thread: std::mem::take(&mut cfg),
+        proxy: event_loop.create_proxy(),
         window: None,
         webview: None,
     };
@@ -126,36 +206,9 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Путь к видео: аргумент командной строки или config.json рядом с exe.
-fn resolve_video(arg: Option<&String>) -> anyhow::Result<PathBuf> {
-    let path = match arg {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let config = exe_dir()?.join("config.json");
-            if config.is_file() {
-                let text = std::fs::read_to_string(&config)?;
-                let json: serde_json::Value = serde_json::from_str(&text)?;
-                let v = json
-                    .get("video")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("в config.json нет поля \"video\""))?;
-                PathBuf::from(v)
-            } else {
-                anyhow::bail!(
-                    "укажите путь к mp4: player.exe <путь_к_mp4> \
-                     или создайте config.json рядом с exe: {{\"video\": \"C:\\\\ads\\\\ad.mp4\"}}"
-                );
-            }
-        }
-    };
-    if !path.is_file() {
-        anyhow::bail!("видео не найдено: {}", path.display());
-    }
-    Ok(strip_verbatim_prefix(path.canonicalize()?))
-}
-
 /// canonicalize() на Windows добавляет префикс `\\?\` (и `\\?\UNC\` для сетевых
 /// путей) — в file:// URL такой путь не кодируется корректно, поэтому убираем его.
+#[allow(dead_code)]
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy().to_string();
     let Some(rest) = s
@@ -168,31 +221,27 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     PathBuf::from(rest)
 }
 
-fn exe_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn exe_dir() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()?.parent().unwrap().to_path_buf())
 }
 
-/// Командная строка для автозапуска. Приоритет: явно указанный путь → config.json
-/// рядом с exe → ничего (плеер стартует и ждёт config.json).
-fn autostart_command(video_arg: Option<&String>) -> anyhow::Result<String> {
+/// Командная строка для автозапуска: exe + аргументы из config.json
+/// (--server и/или видео), если они заданы.
+fn autostart_command() -> anyhow::Result<String> {
     let exe = std::env::current_exe()?;
-    let video = match video_arg {
-        Some(p) => Some(resolve_video(Some(p))?),
-        None => match resolve_video(None) {
-            Ok(p) => Some(p),
-            // Без видео регистрируемся как есть: пользователь дособерёт config.json.
-            Err(_) => None,
-        },
-    };
-    let video_part = match video {
-        Some(v) => format!(" \"{}\"", v.display()),
-        None => String::new(),
-    };
-    Ok(format!("\"{}\"{}", exe.display(), video_part))
+    let cfg = sync::load_config();
+    let mut parts = format!("\"{}\"", exe.display());
+    if let Some(server) = &cfg.server {
+        parts.push_str(&format!(" --server \"{server}\""));
+    }
+    if let Some(video) = &cfg.video {
+        parts.push_str(&format!(" \"{}\"", video.display()));
+    }
+    Ok(parts)
 }
 
-fn install_autostart(video_arg: Option<&String>) -> anyhow::Result<()> {
-    let command = autostart_command(video_arg)?;
+fn install_autostart() -> anyhow::Result<()> {
+    let command = autostart_command()?;
     let status = Command::new("reg")
         .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &command, "/f"])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
@@ -211,9 +260,10 @@ fn remove_autostart() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// HTML-страница плеера: чёрный фон, видео на весь экран, луп, автоперезапуск при ошибке.
+/// HTML-страница плеера: чёрный фон, очередь видео на весь экран, автолистание.
 /// При ошибке показывает текст на экране — это видно при установке на ТВ.
-fn player_html(video: &Path) -> String {
+fn player_html(initial: Option<&Path>) -> String {
+    let initial_src = initial.map(file_url).unwrap_or_default();
     format!(
         r#"<!doctype html>
 <html>
@@ -230,7 +280,7 @@ fn player_html(video: &Path) -> String {
 </style>
 </head>
 <body>
-<video id="v" src="{url}" autoplay playsinline preload="auto"></video>
+<video id="v" src="{initial_src}" autoplay playsinline preload="auto"></video>
 <div id="err"></div>
 <script>
   const v = document.getElementById('v');
@@ -241,22 +291,42 @@ fn player_html(video: &Path) -> String {
     4: 'источник недоступен (MEDIA_ERR_SRC_NOT_SUPPORTED)',
   }};
   function show(t) {{ err.style.display = 'block'; err.textContent = 'EA-TV: ' + t; }}
-  v.play().catch(e => {{ v.muted = true; v.play().catch(e2 => show('play() отклонён: ' + e2)); }});
+  function hide() {{ err.style.display = 'none'; }}
+
+  let queue = [];
+  let qi = 0;
+
+  // Вызывается из Rust (evaluate_script) при обновлении очереди.
+  function setQueue(urls) {{
+    if (!urls || !urls.length) return;
+    if (urls.length === queue.length && urls.every((u, i) => u === queue[i])) return;
+    queue = urls;
+    qi = 0;
+    playCurrent();
+  }}
+
+  function playCurrent() {{
+    if (!queue.length) {{ show('нет контента'); return; }}
+    hide();
+    v.src = queue[qi % queue.length];
+    v.load();
+    v.play().catch(e => {{ v.muted = true; v.play().catch(e2 => show('play() отклонён: ' + e2)); }});
+  }}
+
+  // Конец ролика — следующий в очереди (по кругу).
+  v.addEventListener('ended', () => {{ qi = (qi + 1) % Math.max(queue.length, 1); playCurrent(); }});
+
   v.addEventListener('error', () => {{
     const m = v.error;
     show((m && MEDIA_ERRORS[m.code]) || 'ошибка видео');
-    // Если файл пропал/повреждён — пробуем перечитать через 3 секунды.
-    setTimeout(() => {{ err.style.display = 'none'; v.load(); }}, 3000);
+    // Файл мог исчезнуть — пробуем снова через 3 секунды.
+    setTimeout(() => {{ if (queue.length) playCurrent(); }}, 3000);
   }});
-  v.addEventListener('playing', () => {{ err.style.display = 'none'; }});
-  // Диагностика: состояние через 5 секунд после старта.
-  setTimeout(() => {{
-    if (v.readyState < 2) show('нет данных (readyState=' + v.readyState + ', networkState=' + v.networkState + ')');
-  }}, 5000);
+  v.addEventListener('playing', hide);
 </script>
 </body>
 </html>"#,
-        url = file_url(video)
+        initial_src = initial_src
     )
 }
 
@@ -310,10 +380,11 @@ mod tests {
     }
 
     #[test]
-    fn player_html_contains_url() {
-        let html = player_html(Path::new(r"C:\ads\a.mp4"));
+    fn player_html_contains_queue_logic() {
+        let html = player_html(Some(Path::new(r"C:\ads\a.mp4")));
         assert!(html.contains("file:///"));
         assert!(html.contains("a.mp4"));
+        assert!(html.contains("setQueue"));
         assert!(html.contains("autoplay"));
     }
 }

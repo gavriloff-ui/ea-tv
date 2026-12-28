@@ -1,16 +1,20 @@
 //! REST API: медиа и плейлисты.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use axum::extract::multipart::Multipart;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use shared::{Media, Playlist, PlaylistDetail, PlaylistItem};
+use shared::{
+    AckCommand, Device, Heartbeat, Media, PendingCommand, PlayerStateResponse, PlayerStatus,
+    Playlist, PlaylistDetail, PlaylistItem,
+};
 
 use crate::media;
 
@@ -354,4 +358,212 @@ async fn fetch_items(pool: &SqlitePool, playlist_id: i64) -> Result<Vec<Playlist
     .await
     .map_err(internal)?;
     Ok(rows.into_iter().map(Into::into).collect())
+}
+
+// ---------- устройства и плеер ----------
+
+#[derive(sqlx::FromRow)]
+struct DeviceRow {
+    id: String,
+    name: String,
+    ip: Option<String>,
+    playlist_id: Option<i64>,
+    volume: i64,
+    last_seen: Option<String>,
+    status: String,
+}
+
+impl From<DeviceRow> for Device {
+    fn from(r: DeviceRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            ip: r.ip,
+            playlist_id: r.playlist_id,
+            volume: r.volume as u8,
+            last_seen: r.last_seen,
+            status: match r.status.as_str() {
+                "playing" => PlayerStatus::Playing,
+                "idle" => PlayerStatus::Idle,
+                "error" => PlayerStatus::Error,
+                _ => PlayerStatus::Offline,
+            },
+        }
+    }
+}
+
+/// Регистрация/обновление плеера: новый устройства получает имя-заготовку,
+/// существующее — только обновляем ip и last_seen.
+async fn upsert_device(pool: &SqlitePool, id: &str, ip: Option<&str>) -> Result<(), ApiError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO devices (id, name, ip, last_seen, status) VALUES (?, ?, ?, ?, 'idle')
+         ON CONFLICT(id) DO UPDATE SET ip = excluded.ip, last_seen = excluded.last_seen",
+    )
+    .bind(id)
+    .bind(format!("Плеер-{}", &id.chars().take(8).collect::<String>()))
+    .bind(ip)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// GET /api/devices
+pub async fn list_devices(State(state): State<AppState>) -> Result<Json<Vec<Device>>, ApiError> {
+    let rows = sqlx::query_as::<_, DeviceRow>(
+        "SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices ORDER BY name",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+#[derive(Deserialize)]
+pub struct AssignPlaylist {
+    /// None/null — снять плейлист.
+    pub playlist_id: Option<i64>,
+}
+
+/// PUT /api/devices/:id/playlist — назначить (или снять) плейлист устройству.
+pub async fn assign_playlist(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AssignPlaylist>,
+) -> Result<Json<Device>, ApiError> {
+    let device: Option<DeviceRow> =
+        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    if device.is_none() {
+        return Err((StatusCode::NOT_FOUND, "устройство не найдено".into()));
+    }
+    if let Some(pid) = body.playlist_id {
+        fetch_playlist(&state.pool, pid).await?; // 404, если плейлиста нет
+        sqlx::query("UPDATE devices SET playlist_id = ? WHERE id = ?")
+            .bind(pid)
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    } else {
+        sqlx::query("UPDATE devices SET playlist_id = NULL WHERE id = ?")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    }
+    let row: DeviceRow =
+        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    Ok(Json(row.into()))
+}
+
+#[derive(Deserialize)]
+pub struct StateQuery {
+    pub device: String,
+}
+
+/// GET /api/player/state?device=<id> — активный плейлист + команды плееру.
+/// Заодно регистрирует устройство и обновляет его last_seen.
+pub async fn player_state(
+    State(state): State<AppState>,
+    Query(q): Query<StateQuery>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Result<Json<PlayerStateResponse>, ApiError> {
+    upsert_device(&state.pool, &q.device, Some(&addr.ip().to_string())).await?;
+
+    let playlist = match fetch_device_playlist(&state.pool, &q.device).await? {
+        Some(pid) => Some(PlaylistDetail {
+            playlist: fetch_playlist(&state.pool, pid).await?,
+            items: fetch_items(&state.pool, pid).await?,
+        }),
+        None => None,
+    };
+
+    #[derive(sqlx::FromRow)]
+    struct CommandRow {
+        id: i64,
+        command: String,
+    }
+    let commands: Vec<PendingCommand> =
+        sqlx::query_as::<_, CommandRow>(
+            "SELECT id, command FROM commands WHERE device_id = ? AND status = 'pending' ORDER BY id",
+        )
+        .bind(&q.device)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .filter_map(|r| {
+            serde_json::from_str::<shared::PlayerCommand>(&r.command)
+                .map(|command| PendingCommand { id: r.id, command })
+                .ok()
+        })
+        .collect();
+
+    Ok(Json(PlayerStateResponse { playlist, commands }))
+}
+
+async fn fetch_device_playlist(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<i64>, ApiError> {
+    let row: Option<(Option<i64>,)> =
+        sqlx::query_as("SELECT playlist_id FROM devices WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    Ok(row.and_then(|(pid,)| pid))
+}
+
+/// POST /api/player/heartbeat — статус плеера.
+pub async fn heartbeat(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(hb): Json<Heartbeat>,
+) -> Result<StatusCode, ApiError> {
+    upsert_device(&state.pool, &hb.device_id, Some(&addr.ip().to_string())).await?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let status = match hb.status {
+        PlayerStatus::Playing => "playing",
+        PlayerStatus::Idle => "idle",
+        PlayerStatus::Error => "error",
+        PlayerStatus::Offline => "offline",
+    };
+    sqlx::query("UPDATE devices SET status = ?, last_seen = ? WHERE id = ?")
+        .bind(status)
+        .bind(&now)
+        .bind(&hb.device_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/player/ack — результат выполнения команды.
+pub async fn ack_command(
+    State(state): State<AppState>,
+    Json(ack): Json<AckCommand>,
+) -> Result<StatusCode, ApiError> {
+    let status = if ack.ok { "done" } else { "failed" };
+    let res = sqlx::query("UPDATE commands SET status = ? WHERE id = ? AND device_id = ?")
+        .bind(status)
+        .bind(ack.command_id)
+        .bind(&ack.device_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    if res.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "команда не найдена".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

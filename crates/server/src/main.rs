@@ -1,7 +1,7 @@
 //! EA-TV server — HTTP-сервер: медиа, плейлисты, API, web-панель.
 //!
-//! Этап 2: REST API (медиа + плейлисты), раздача видео с Range-поддержкой.
-//! Web-панель — этап 3.
+//! Этап 3: REST API (медиа + плейлисты + устройства/плеер), раздача видео
+//! с Range-поддержкой. Web-панель (дашборд) — этап 4.
 
 mod api;
 mod db;
@@ -40,6 +40,12 @@ async fn main() {
             "/api/playlists/{id}",
             get(api::get_playlist).put(api::update_playlist).delete(api::delete_playlist),
         )
+        // Устройства и плеер
+        .route("/api/devices", get(api::list_devices))
+        .route("/api/devices/{id}/playlist", axum::routing::put(api::assign_playlist))
+        .route("/api/player/state", get(api::player_state))
+        .route("/api/player/heartbeat", axum::routing::post(api::heartbeat))
+        .route("/api/player/ack", axum::routing::post(api::ack_command))
         // Видео могут быть тяжёлыми — поднимаем лимит тела запроса до 2 GiB.
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
         .with_state(state);
@@ -51,7 +57,13 @@ async fn main() {
 
     println!("EA-TV server запущен: http://{}", listener.local_addr().expect("адрес"));
 
-    axum::serve(listener, app).await.expect("сервер аварийно завершился");
+    // ConnectInfo нужен хендлерам плеера (IP устройства в heartbeat/state).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("сервер аварийно завершился");
 }
 
 async fn index() -> &'static str {
