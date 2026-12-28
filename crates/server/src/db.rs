@@ -1,0 +1,58 @@
+//! SQLite: подключение и миграции.
+
+use std::path::Path;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS playlists (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    ip          TEXT,
+    playlist_id INTEGER REFERENCES playlists(id),
+    volume      INTEGER NOT NULL DEFAULT 80,
+    last_seen   TEXT,
+    status      TEXT NOT NULL DEFAULT 'offline'
+);
+
+CREATE TABLE IF NOT EXISTS media (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename    TEXT NOT NULL,
+    stored_name TEXT NOT NULL UNIQUE,
+    size        INTEGER NOT NULL,
+    duration    REAL,
+    uploaded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    media_id    INTEGER NOT NULL REFERENCES media(id),
+    position    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist ON playlist_items(playlist_id, position);
+"#;
+
+/// Открыть (и при необходимости создать) базу `ea-tv.db` в каталоге данных.
+pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
+    std::fs::create_dir_all(data_dir)?;
+    let db_path = data_dir.join("ea-tv.db");
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(true)
+        // WAL: чтения не блокируют запись.
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await?;
+    // raw_sql: в одной строке несколько CREATE TABLE — query() не prepared-запрос.
+    sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+    Ok(pool)
+}

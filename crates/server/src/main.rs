@@ -1,12 +1,48 @@
-//! EA-TV server —HTTP-сервер: медиа, плейлисты, API, web-панель.
+//! EA-TV server — HTTP-сервер: медиа, плейлисты, API, web-панель.
 //!
-//! Этап 0: заглушка, отвечающая "EA-TV server ok" на `/`.
+//! Этап 2: REST API (медиа + плейлисты), раздача видео с Range-поддержкой.
+//! Web-панель — этап 3.
 
-use axum::{Router, routing::get};
+mod api;
+mod db;
+mod media;
+
+use std::path::PathBuf;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{delete, get};
 
 #[tokio::main]
 async fn main() {
-    let app = Router::new().route("/", get(index));
+    // Каталог данных: рядом с exe или ./data (gitignore).
+    let data_dir = std::env::var_os("EA_TV_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let beside_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("data")));
+            beside_exe.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("data"))
+        });
+
+    let pool = db::open(&data_dir).await.expect("не удалось открыть базу данных");
+    let state = api::AppState { pool, data_dir };
+
+    let app = Router::new()
+        .route("/", get(index))
+        // Медиа
+        .route("/api/media", get(api::list_media).post(api::upload_media))
+        .route("/api/media/{id}", delete(api::delete_media))
+        .route("/media/{id}/file", get(api::get_media_file))
+        // Плейлисты
+        .route("/api/playlists", get(api::list_playlists).post(api::create_playlist))
+        .route(
+            "/api/playlists/{id}",
+            get(api::get_playlist).put(api::update_playlist).delete(api::delete_playlist),
+        )
+        // Видео могут быть тяжёлыми — поднимаем лимит тела запроса до 2 GiB.
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
+        .with_state(state);
 
     let addr = "0.0.0.0:8080";
     let listener = tokio::net::TcpListener::bind(addr)

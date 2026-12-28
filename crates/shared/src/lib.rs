@@ -51,6 +51,13 @@ pub struct Playlist {
     pub name: String,
 }
 
+/// Плейлист вместе с элементами очереди (для дашборда и плеера).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistDetail {
+    pub playlist: Playlist,
+    pub items: Vec<PlaylistItem>,
+}
+
 /// Элемент плейлиста: позиция ролика в очереди.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistItem {

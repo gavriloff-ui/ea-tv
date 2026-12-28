@@ -5,6 +5,7 @@
 # Runtime data (БД, загруженные медиа, кэш плеера)
 crates/server/data/
 crates/player/cache/
+/data/
 
 # Logs
 *.log
