@@ -1,0 +1,10 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Runtime data (БД, загруженные медиа, кэш плеера)
+crates/server/data/
+crates/player/cache/
+
+# Logs
+*.log
