@@ -1,5 +1,7 @@
 //! Общие типы и контракт API между сервером и плеером (EA-TV).
 
+pub mod logging;
+
 use serde::{Deserialize, Serialize};
 
 /// Состояние плеера.

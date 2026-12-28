@@ -14,3 +14,5 @@ sqlx = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 rust-embed = { version = "8", features = ["debug-embed"] }
+tracing = "0.1"
+disk-space = "0.1"

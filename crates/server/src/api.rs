@@ -94,17 +94,51 @@ pub async fn upload_media(
         }
         let stored = media::stored_name(&original);
         let path = media::media_path(&state.data_dir, &stored);
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(internal)?;
+        let parent = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&parent).map_err(internal)?;
+
+        // Проверка диска до записи: не занимаем весь том обрывками.
+        if let Some(free) = media::free_space(&parent) {
+            if free < media::MIN_FREE_BYTES {
+                return Err((
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    format!(
+                        "недостаточно места на диске сервера: свободно {} MiB, нужно минимум {} MiB",
+                        free / (1024 * 1024),
+                        media::MIN_FREE_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
+        }
 
         let mut file = tokio::fs::File::create(&path).await.map_err(internal)?;
         let mut size: i64 = 0;
+        let mut write_error: Option<(StatusCode, String)> = None;
         while let Some(chunk) = futures_util::StreamExt::next(&mut field).await {
-            let chunk = chunk.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    // Обрыв тела запроса — вина клиента.
+                    write_error = Some((StatusCode::BAD_REQUEST, e.to_string()));
+                    break;
+                }
+            };
             size += chunk.len() as i64;
-            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(internal)?;
+            if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
+                write_error = Some((StatusCode::INTERNAL_SERVER_ERROR, format!("ошибка записи на диск: {e}")));
+                break;
+            }
         }
-        tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(internal)?;
+        if write_error.is_none() {
+            if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
+                write_error = Some((StatusCode::INTERNAL_SERVER_ERROR, format!("ошибка записи на диск: {e}")));
+            }
+        }
         drop(file);
+        if let Some((status, msg)) = write_error {
+            let _ = tokio::fs::remove_file(&path).await; // убрать недокачанный хвост
+            return Err((status, msg));
+        }
 
         let uploaded_at = chrono::Utc::now().to_rfc3339();
         let row = sqlx::query_as::<_, MediaRow>(

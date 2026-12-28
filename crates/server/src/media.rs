@@ -25,6 +25,14 @@ pub fn media_path(data_dir: &Path, stored_name: &str) -> PathBuf {
     data_dir.join("media").join(stored_name)
 }
 
+/// Минимум свободного места на диске сервера для загрузки медиа.
+pub const MIN_FREE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
+
+/// Свободное место на диске с `dir` (байты); `None` — если определить не удалось.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    disk_space::DiskSpace::new(dir).ok().map(|d| d.available)
+}
+
 /// Раздать файл с поддержкой HTTP Range (206) — иначе `<video>` в браузере
 /// не сможет перематывать.
 pub async fn serve_file(path: &Path, headers: &HeaderMap) -> Response {

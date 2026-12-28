@@ -17,6 +17,9 @@ use crate::SyncEvent;
 /// Период опроса сервера.
 const POLL: Duration = Duration::from_secs(5);
 
+/// Минимум свободного места на диске плеера для загрузки новых роликов.
+const MIN_FREE_CACHE: u64 = 200 * 1024 * 1024; // 200 MiB
+
 /// Конфигурация плеера: config.json рядом с exe (+ переопределение аргументами).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -106,6 +109,7 @@ fn poll_server(
 ) -> Option<String> {
     let device_id = cfg.device_id.clone().unwrap_or_default();
     let result = fetch_state(server, &device_id);
+    let mut hb_error: Option<String> = None;
 
     match result {
         Ok(state) => {
@@ -125,12 +129,20 @@ fn poll_server(
                     save_queue(&detail.items.iter().map(|i| i.media_id).collect::<Vec<_>>());
                     let cache = cache_dir();
                     let mut paths = Vec::new();
+                    let mut dl_error: Option<String> = None;
                     for item in &detail.items {
                         match ensure_cached(server, item.media_id, &cache) {
                             Ok(p) => paths.push(p),
-                            Err(e) => eprintln!("EA-TV: не удалось скачать ролик {}: {e}", item.media_id),
+                            Err(e) => {
+                                tracing::warn!("не удалось скачать ролик {}: {e}", item.media_id);
+                                if dl_error.is_none() {
+                                    dl_error = Some(e.to_string());
+                                }
+                            }
                         }
                     }
+                    // Ошибки загрузки показываем в дашборде через heartbeat.
+                    hb_error = dl_error;
                     Some(paths)
                 }
                 // Плейлист не назначен: локальный ролик из конфига, если есть.
@@ -144,6 +156,7 @@ fn poll_server(
 
             let status = match &queue {
                 Some(paths) if !paths.is_empty() => PlayerStatus::Playing,
+                _ if hb_error.is_some() => PlayerStatus::Error,
                 _ => PlayerStatus::Idle,
             };
             let sig = queue
@@ -156,10 +169,10 @@ fn poll_server(
                 }
             }
 
-            let _ = send_heartbeat(server, &device_id, status, None);
+            let _ = send_heartbeat(server, &device_id, status, hb_error);
         }
         Err(e) => {
-            eprintln!("EA-TV: сервер недоступен ({e}) — играю из кэша");
+            tracing::warn!("сервер недоступен ({e}) — играю из кэша");
             // Оффлайн: последняя известная очередь, только уже скачанные файлы.
             if let Some(paths) = cached_queue() {
                 let sig = Some(format!(
@@ -211,15 +224,33 @@ fn ensure_cached(server: &str, media_id: i64, cache: &Path) -> anyhow::Result<Pa
     if path.is_file() {
         return Ok(path);
     }
+    // Диск кончился — не начинаем загрузку, оставляем место под работающий кэш.
+    if let Some(free) = disk_space::DiskSpace::new(cache).ok().map(|d| d.available) {
+        if free < MIN_FREE_CACHE {
+            anyhow::bail!(
+                "мало места на диске: свободно {} MiB (нужно {} MiB)",
+                free / (1024 * 1024),
+                MIN_FREE_CACHE / (1024 * 1024)
+            );
+        }
+    }
     let url = format!("{server}/media/{media_id}/file");
     let resp = ureq::get(&url)
         .timeout(Duration::from_secs(300))
         .call()?;
     let part = cache.join(format!("{media_id}.mp4.part"));
-    let mut file = std::fs::File::create(&part)?;
-    std::io::copy(&mut resp.into_reader(), &mut file)?;
-    drop(file);
-    std::fs::rename(&part, &path)?;
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::File::create(&part)?;
+        std::io::copy(&mut resp.into_reader(), &mut file)?;
+        use std::io::Write;
+        file.flush()?;
+        std::fs::rename(&part, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part); // убрать недокачанный хвост
+    }
+    result?;
     Ok(path)
 }
 
@@ -252,7 +283,7 @@ pub fn ack(server: &str, device_id: &str, command_id: i64, ok: bool, error: Opti
     let value = match serde_json::to_value(&body) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("EA-TV: ack команды {command_id}: {e}");
+            tracing::error!("ack команды {command_id}: {e}");
             return;
         }
     };
@@ -260,7 +291,7 @@ pub fn ack(server: &str, device_id: &str, command_id: i64, ok: bool, error: Opti
         .timeout(Duration::from_secs(10))
         .send_json(value);
     if let Err(e) = res {
-        eprintln!("EA-TV: ack команды {command_id} не ушёл: {e}");
+        tracing::warn!("ack команды {command_id} не ушёл: {e}");
     }
 }
 

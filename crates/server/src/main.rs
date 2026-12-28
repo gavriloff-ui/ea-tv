@@ -59,7 +59,10 @@ async fn main() {
             beside_exe.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("data"))
         });
 
+    shared::logging::init("server", &data_dir);
+
     let pool = db::open(&data_dir).await.expect("не удалось открыть базу данных");
+    tracing::info!("база данных: {}", data_dir.display());
     let state = api::AppState { pool, data_dir };
 
     let app = Router::new()
@@ -96,7 +99,7 @@ async fn main() {
         .await
         .expect("не удалось занять порт 8080 — сервер уже запущен?");
 
-    println!("EA-TV server запущен: http://{}", listener.local_addr().expect("адрес"));
+    tracing::info!("EA-TV server запущен: http://{}", listener.local_addr().expect("адрес"));
 
     // ConnectInfo нужен хендлерам плеера (IP устройства в heartbeat/state).
     axum::serve(

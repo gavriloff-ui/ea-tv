@@ -198,7 +198,7 @@ impl App {
     fn eval_js(&self, js: &str) {
         if let Some(wv) = &self.webview {
             if let Err(e) = wv.evaluate_script(js) {
-                eprintln!("EA-TV: не удалось выполнить JS: {e}");
+                tracing::error!("не удалось выполнить JS: {e}");
             }
         }
     }
@@ -222,6 +222,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut cfg = sync::load_config();
+
+    // Логи: <каталог exe>/logs/player.log.YYYY-MM-DD + консоль.
+    if let Ok(dir) = exe_dir() {
+        shared::logging::init("player", &dir);
+    }
     // Аргументы переопределяют config.json; если что-то задано — сохраняем,
     // чтобы автозапуск после перезагрузки работал без аргументов.
     let mut changed = false;
@@ -252,9 +257,9 @@ fn main() -> anyhow::Result<()> {
         sync::save_config(&cfg);
     }
     if let Some(server) = &cfg.server {
-        println!("EA-TV player: сервер {server}, устройство {}", cfg.device_id.as_deref().unwrap_or("?"));
+        tracing::info!("сервер {server}, устройство {}", cfg.device_id.as_deref().unwrap_or("?"));
     } else if let Some(video) = &cfg.video {
-        println!("EA-TV player: локальный режим, играю {}", video.display());
+        tracing::info!("локальный режим, играю {}", video.display());
     }
 
     // Запрет сна и гашения экрана, пока процесс жив.
