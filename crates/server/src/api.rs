@@ -284,13 +284,14 @@ pub async fn put_media_thumb(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// PUT /api/media/:id — переименование и/или сохранение разрешения кадра.
+/// PUT /api/media/:id — переименование и/или сохранение разрешения/длительности.
 /// Клиент шлёт только изменённые поля; неизвестные (`null`) не трогаем.
 #[derive(Deserialize)]
 pub struct UpdateMedia {
     filename: Option<String>,
     width: Option<i64>,
     height: Option<i64>,
+    duration: Option<f64>,
 }
 
 pub async fn update_media(
@@ -298,7 +299,7 @@ pub async fn update_media(
     Path(id): Path<i64>,
     Json(body): Json<UpdateMedia>,
 ) -> Result<Json<Media>, ApiError> {
-    if body.filename.is_none() && body.width.is_none() && body.height.is_none() {
+    if body.filename.is_none() && body.width.is_none() && body.height.is_none() && body.duration.is_none() {
         return Err((StatusCode::BAD_REQUEST, "нечего обновлять".into()));
     }
     for (name, v) in [("width", body.width), ("height", body.height)] {
@@ -306,6 +307,12 @@ pub async fn update_media(
             if parse_dim(&v.to_string()).is_none() {
                 return Err((StatusCode::BAD_REQUEST, format!("некорректное {name}: {v}")));
             }
+        }
+    }
+    if let Some(d) = body.duration {
+        // Длительность в секундах: разумный предел — 24 часа.
+        if !(d.is_finite() && d > 0.0 && d <= 86400.0) {
+            return Err((StatusCode::BAD_REQUEST, format!("некорректная длительность: {d}")));
         }
     }
     let mut filename: Option<String> = None;
@@ -351,6 +358,14 @@ pub async fn update_media(
     if let Some(h) = body.height {
         sqlx::query("UPDATE media SET height = ? WHERE id = ?")
             .bind(h)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    }
+    if let Some(d) = body.duration {
+        sqlx::query("UPDATE media SET duration = ? WHERE id = ?")
+            .bind(d)
             .bind(id)
             .execute(&state.pool)
             .await
@@ -431,13 +446,32 @@ pub async fn get_media_file(
 struct PlaylistRow {
     id: i64,
     name: String,
+    device_count: i64,
+    item_count: i64,
+    total_duration: Option<f64>,
 }
 
 impl From<PlaylistRow> for Playlist {
     fn from(r: PlaylistRow) -> Self {
-        Self { id: r.id, name: r.name }
+        Self {
+            id: r.id,
+            name: r.name,
+            device_count: r.device_count,
+            item_count: r.item_count,
+            total_duration: r.total_duration,
+        }
     }
 }
+
+/// Выборка плейлиста со счётчиками: устройства, ролики, суммарная
+/// длительность очереди. Используется везде, где отдаётся Playlist.
+const PLAYLIST_SELECT: &str = "SELECT p.id, p.name, \
+     (SELECT COUNT(*) FROM devices d WHERE d.playlist_id = p.id) AS device_count, \
+     (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) AS item_count, \
+     (SELECT SUM(m.duration) FROM playlist_items pi \
+        JOIN media m ON m.id = pi.media_id \
+      WHERE pi.playlist_id = p.id) AS total_duration \
+     FROM playlists p";
 
 #[derive(sqlx::FromRow)]
 struct ItemRow {
@@ -469,7 +503,7 @@ pub struct UpdatePlaylist {
 pub async fn list_playlists(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Playlist>>, ApiError> {
-    let rows = sqlx::query_as::<_, PlaylistRow>("SELECT id, name FROM playlists ORDER BY id")
+    let rows = sqlx::query_as::<_, PlaylistRow>(&format!("{PLAYLIST_SELECT} ORDER BY p.id"))
         .fetch_all(&state.pool)
         .await
         .map_err(internal)?;
@@ -485,12 +519,14 @@ pub async fn create_playlist(
     if name.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "пустое имя плейлиста".into()));
     }
-    let row = sqlx::query_as::<_, PlaylistRow>("INSERT INTO playlists (name) VALUES (?) RETURNING id, name")
-        .bind(name)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(internal)?;
-    Ok((StatusCode::CREATED, Json(row.into())))
+    let (id,): (i64,) =
+        sqlx::query_as("INSERT INTO playlists (name) VALUES (?) RETURNING id")
+            .bind(name)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let playlist = fetch_playlist(&state.pool, id).await?;
+    Ok((StatusCode::CREATED, Json(playlist)))
 }
 
 /// GET /api/playlists/:id
@@ -595,12 +631,60 @@ pub async fn delete_playlist(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// POST /api/playlists/:id/duplicate — копия плейлиста вместе с очередью.
+pub async fn duplicate_playlist(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<(StatusCode, Json<Playlist>), ApiError> {
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let name: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM playlists WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?;
+    let Some((name,)) = name else {
+        return Err((StatusCode::NOT_FOUND, "плейлист не найден".into()));
+    };
+    let new_name = if name.len() > 250 {
+        format!("{} (копия)", &name[..250])
+    } else {
+        format!("{name} (копия)")
+    };
+    let (new_id,): (i64,) =
+        sqlx::query_as("INSERT INTO playlists (name) VALUES (?) RETURNING id")
+            .bind(&new_name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+    let items: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT position, media_id FROM playlist_items WHERE playlist_id = ? ORDER BY position")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal)?;
+    for (position, media_id) in items {
+        sqlx::query("INSERT INTO playlist_items (playlist_id, media_id, position) VALUES (?, ?, ?)")
+            .bind(new_id)
+            .bind(media_id)
+            .bind(position)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
+    let playlist = fetch_playlist(&state.pool, new_id).await?;
+    Ok((StatusCode::CREATED, Json(playlist)))
+}
+
 async fn fetch_playlist(pool: &SqlitePool, id: i64) -> Result<Playlist, ApiError> {
-    let row = sqlx::query_as::<_, PlaylistRow>("SELECT id, name FROM playlists WHERE id = ?")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(internal)?;
+    let row = sqlx::query_as::<_, PlaylistRow>(&format!(
+        "{PLAYLIST_SELECT} WHERE p.id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
     row.map(Into::into)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "плейлист не найден".into()))
 }

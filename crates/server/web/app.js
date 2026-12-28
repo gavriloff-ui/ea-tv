@@ -23,6 +23,14 @@ function fmtSize(bytes) {
   return (bytes / 1024 / 1024).toFixed(1) + " МБ";
 }
 
+// Русское склонение: pluralRu(2, "ролик", "роликов", "роликов") → "роликов".
+function pluralRu(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
 function fmtTime(iso) {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -384,7 +392,7 @@ function renderMediaTable() {
 
     const acts = document.createElement("td");
     acts.className = "remote";
-    acts.append(makeVideoBtn(m), makeDownloadBtn(m), makeDeleteBtn(m));
+    acts.append(makeVideoBtn(m), makeAddToPlBtn(m), makeDownloadBtn(m), makeDeleteBtn(m));
 
     tr.append(chk, idCell, thumbCell, name, size, dur, up, acts);
     body.appendChild(tr);
@@ -444,7 +452,7 @@ function renderMediaGrid() {
     }
     const acts = document.createElement("div");
     acts.className = "card-acts";
-    acts.append(makeVideoBtn(m), makeDownloadBtn(m), makeDeleteBtn(m));
+    acts.append(makeVideoBtn(m), makeAddToPlBtn(m), makeDownloadBtn(m), makeDeleteBtn(m));
     info.appendChild(acts);
     card.appendChild(info);
 
@@ -484,6 +492,69 @@ function makeVideoBtn(m) {
   play.title = "Просмотр";
   play.addEventListener("click", () => openVideo(m));
   return play;
+}
+
+// «В плейлист…» — быстрое добавление ролика из строки/карточки библиотеки.
+let plMenuEl = null;
+
+function makeAddToPlBtn(m) {
+  const btn = document.createElement("button");
+  btn.className = "icon";
+  btn.textContent = "＋";
+  btn.title = "Добавить в плейлист";
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (plMenuEl) { closePlMenu(); return; }
+    openPlMenu(btn, m);
+  });
+  return btn;
+}
+
+function openPlMenu(anchor, m) {
+  if (!playlists.length) {
+    toast("Плейлистов нет — создайте на вкладке «Плейлисты»", true);
+    return;
+  }
+  const menu = document.createElement("div");
+  menu.className = "pl-menu";
+  for (const p of playlists) {
+    const item = document.createElement("div");
+    item.className = "pl-menu-item";
+    item.textContent = p.name;
+    item.title = `Добавить в «${p.name}»`;
+    item.addEventListener("click", async () => {
+      closePlMenu();
+      try {
+        const detail = await api(`/api/playlists/${p.id}`);
+        const ids = detail.items.map((it) => it.media_id);
+        if (ids.includes(m.id)) {
+          toast(`Ролик уже в плейлисте «${p.name}»`);
+          return;
+        }
+        ids.push(m.id);
+        await api(`/api/playlists/${p.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: ids }),
+        });
+        toast(`Добавлено в «${p.name}»`);
+        refreshMedia(); // обновить «в плейлистах: N»
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+    menu.appendChild(item);
+  }
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  menu.style.left = Math.max(4, Math.min(r.left, window.innerWidth - 230)) + "px";
+  menu.style.top = r.bottom + 4 + "px";
+  plMenuEl = menu;
+  setTimeout(() => document.addEventListener("click", closePlMenu, { once: true }), 0);
+}
+
+function closePlMenu() {
+  if (plMenuEl) { plMenuEl.remove(); plMenuEl = null; }
 }
 
 function makeDownloadBtn(m) {
@@ -608,8 +679,9 @@ $("#media-del-selected").addEventListener("click", async () => {
 
 let confirmResolve = null;
 
-function askConfirm(text) {
+function askConfirm(text, yesLabel = "Удалить") {
   $("#confirm-text").textContent = text;
+  $("#confirm-yes").textContent = yesLabel;
   $("#confirm-modal").hidden = false;
   $("#confirm-yes").focus();
   return new Promise((resolve) => { confirmResolve = resolve; });
@@ -635,6 +707,7 @@ let videoShotTarget = null; // медиа, открытое в просмотр�
 function openVideo(m) {
   const v = $("#video-player");
   videoShotTarget = m;
+  plPreview = null;
   $("#video-modal").hidden = false;
   v.src = `/media/${m.id}/file`;
   v.play().catch(() => {});
@@ -647,6 +720,8 @@ function closeVideo() {
   v.load();
   $("#video-modal").hidden = true;
   videoShotTarget = null;
+  plPreview = null; // предпросмотр плейлиста остановлен
+  $("#video-shot").hidden = false;
 }
 
 $("#video-close").addEventListener("click", closeVideo);
@@ -785,14 +860,14 @@ function dataUrlToBlob(dataUrl) {
   return new Blob([arr], { type: mime });
 }
 
-// ---------- разрешение старых роликов ----------
-// У роликов, загруженных до появления этого поля, нет width/height: снимаем
-// их лениво из метаданных видео и сохраняем через PUT (один раз на ролик).
+// ---------- разрешение и длительность старых роликов ----------
+// У роликов, загруженных до появления этих полей, нет width/height/duration:
+// снимаем их лениво из метаданных видео и сохраняем через PUT (один раз).
 const dimProbed = new Set();
 
 function maybeProbeDims() {
   for (const m of media) {
-    if ((m.width && m.height) || dimProbed.has(m.id)) continue;
+    if ((m.width && m.height && m.duration) || dimProbed.has(m.id)) continue;
     dimProbed.add(m.id);
     probeDim(m);
   }
@@ -813,15 +888,19 @@ function probeDim(m) {
   video.onloadedmetadata = async () => {
     const w = video.videoWidth;
     const h = video.videoHeight;
+    const d = video.duration;
     if (!w || !h) return finish(false);
+    const body = { width: w, height: h };
+    if (isFinite(d) && d > 0) body.duration = Math.round(d * 1000) / 1000;
     try {
       await api(`/api/media/${m.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ width: w, height: h }),
+        body: JSON.stringify(body),
       });
       m.width = w;
       m.height = h;
+      if (body.duration) m.duration = body.duration;
       finish(true);
     } catch {
       finish(false);
@@ -1192,11 +1271,19 @@ function uploadOne(it) {
 
 // ---------- плейлисты ----------
 
+let plAddSel = new Set();   // ролики, отмеченные в списке «добавить»
+let plAddQuery = "";        // фильтр списка «добавить»
+let plDragIdx = null;       // индекс перетаскиваемой строки очереди
+let plPreview = null;       // состояние предпросмотра { queue, idx }
+
 async function refreshPlaylists() {
   try {
     playlists = await api("/api/playlists");
     connState(true);
+    // Пока идёт инлайн-переименование или перетаскивание — DOM не трогаем,
+    // иначе автообновление подменит элемент под курсором.
     const ul = $("#pl-list");
+    if (ul.querySelector(".renaming") || plDragIdx != null) return;
     ul.innerHTML = "";
     if (!playlists.length) {
       ul.innerHTML = '<li class="hint">Плейлистов нет — создайте.</li>';
@@ -1206,13 +1293,38 @@ async function refreshPlaylists() {
     }
     for (const p of playlists) {
       const li = document.createElement("li");
-      li.textContent = p.name;
       li.dataset.id = p.id;
       if (currentPl && currentPl.playlist.id === p.id) li.classList.add("active");
-      li.addEventListener("click", () => openPlaylist(p.id));
+
+      const name = document.createElement("span");
+      name.className = "pl-name";
+      name.textContent = p.name;
+      name.title = "Двойной клик — переименовать";
+
+      const meta = document.createElement("span");
+      meta.className = "pl-meta";
+      const bits = [`${p.item_count} ${pluralRu(p.item_count, "ролик", "роликов", "роликов")}`];
+      if (p.total_duration != null && p.total_duration > 0) bits.push(fmtDur(p.total_duration));
+      if (p.device_count > 0) bits.push(`📺 ${p.device_count}`);
+      meta.textContent = bits.join(" · ");
+
+      li.append(name, meta);
+      li.addEventListener("click", () => {
+        if (!name.isContentEditable) openPlaylist(p.id);
+      });
+      name.addEventListener("dblclick", (ev) => {
+        ev.stopPropagation();
+        renamePlaylist(name, p);
+      });
       ul.appendChild(li);
     }
-    if (!currentPl) openPlaylist(playlists[0].id);
+    if (!currentPl) await openPlaylist(playlists[0].id);
+    // Длительности в очереди зависят от списка media: перерисовываем,
+    // если ленивый probe его обновил (кроме случаев переименования/DnD).
+    if (currentPl && currentPl.playlist.id && !$("#pl-editor").hidden) {
+      renderItems();
+      renderPlMeta();
+    }
   } catch {
     connState(false);
   }
@@ -1226,25 +1338,77 @@ async function openPlaylist(id) {
       li.classList.toggle("active", Number(li.dataset.id) === id));
     $("#pl-editor").hidden = false;
     $("#pl-edit-name").value = currentPl.playlist.name;
+    renderPlMeta();
     renderItems();
-    fillMediaSelect();
+    renderAddList();
   } catch (e) {
     toast(e.message, true);
   }
 }
 
-function fillMediaSelect() {
-  const sel = $("#pl-add-media");
-  sel.innerHTML = "";
-  for (const m of media) {
-    const opt = document.createElement("option");
-    opt.value = m.id;
-    const dur = m.duration ? ` · ${fmtDur(m.duration)}` : "";
-    opt.textContent = `#${m.id} ${m.filename}${dur}`;
-    sel.appendChild(opt);
+// Строка со статистикой открытого плейлиста: использование + суммарная длительность.
+function renderPlMeta() {
+  const p = currentPl.playlist;
+  $("#pl-usage").textContent = p.device_count > 0
+    ? `используется: ${p.device_count} ${pluralRu(p.device_count, "устройство", "устройства", "устройств")}`
+    : "не назначен ни одному устройству";
+  let total = 0;
+  for (const it of currentPl.items) {
+    const m = media.find((x) => x.id === it.media_id);
+    if (m && m.duration) total += m.duration;
   }
+  $("#pl-meta").textContent =
+    `${currentPl.items.length} ${pluralRu(currentPl.items.length, "ролик", "роликов", "роликов")}` +
+    (total > 0 ? ` · суммарно ${fmtDur(total)}` : "");
 }
 
+// Список «добавить ролик»: чекбоксы по всем роликам библиотеки с поиском.
+// Уже добавленные в плейлист помечаются и отключаются.
+function renderAddList() {
+  const box = $("#pl-add-list");
+  box.innerHTML = "";
+  const inPl = new Set(currentPl.items.map((it) => it.media_id));
+  const q = plAddQuery.toLowerCase();
+  const arr = media.filter((m) => !q || m.filename.toLowerCase().includes(q));
+  if (!arr.length) {
+    box.innerHTML = '<p class="hint">Ничего не найдено.</p>';
+    updateAddSelUi();
+    return;
+  }
+  for (const m of arr) {
+    const added = inPl.has(m.id);
+    const row = document.createElement("label");
+    row.className = "pl-add-row" + (added ? " in-pl" : "");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = plAddSel.has(m.id);
+    cb.disabled = added;
+    cb.addEventListener("change", () => {
+      if (cb.checked) plAddSel.add(m.id); else plAddSel.delete(m.id);
+      updateAddSelUi();
+    });
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = `#${m.id} ${m.filename}`;
+    const dur = document.createElement("span");
+    dur.className = "dur";
+    dur.textContent = added ? "✓ в плейлисте" : fmtDur(m.duration);
+    row.append(cb, name, dur);
+    box.appendChild(row);
+  }
+  updateAddSelUi();
+}
+
+function updateAddSelUi() {
+  const n = plAddSel.size;
+  const b = $("#pl-add-sel");
+  b.textContent = n ? `Добавить выбранные (${n})` : "Добавить выбранные";
+  b.disabled = n === 0;
+  const inPl = new Set(currentPl.items.map((it) => it.media_id));
+  $("#pl-add-all").disabled = media.every((m) => inPl.has(m.id));
+}
+
+// Очередь роликов: миниатюра, имя, длительность, перетаскивание и стрелки.
 function renderItems() {
   const ol = $("#pl-items");
   ol.innerHTML = "";
@@ -1252,8 +1416,26 @@ function renderItems() {
   currentPl.items.forEach((it, i) => {
     const m = media.find((x) => x.id === it.media_id);
     const li = document.createElement("li");
-    li.innerHTML = `<span class="pos">${i + 1}.</span><span class="name"></span>`;
-    li.children[1].textContent = m ? m.filename : `медиа #${it.media_id}`;
+    li.draggable = true;
+
+    const pos = document.createElement("span");
+    pos.className = "pos";
+    pos.textContent = i + 1 + ".";
+    li.appendChild(pos);
+
+    if (m) {
+      const th = makeThumbImg(m);
+      th.className = "item-thumb";
+      li.appendChild(th);
+    }
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = m ? m.filename : `медиа #${it.media_id}`;
+    li.appendChild(name);
+    const dur = document.createElement("span");
+    dur.className = "dur";
+    dur.textContent = fmtDur(m && m.duration);
+    li.appendChild(dur);
 
     const up = document.createElement("button");
     up.className = "icon";
@@ -1273,6 +1455,41 @@ function renderItems() {
     del.addEventListener("click", () => removeItem(i));
 
     li.append(up, down, del);
+
+    // Перетаскивание строк для сортировки.
+    li.addEventListener("dragstart", (ev) => {
+      plDragIdx = i;
+      li.classList.add("dragging");
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", String(i));
+    });
+    li.addEventListener("dragend", () => {
+      plDragIdx = null;
+      li.classList.remove("dragging");
+      ol.querySelectorAll(".drag-over").forEach((x) => x.classList.remove("drag-over"));
+    });
+    li.addEventListener("dragover", (ev) => {
+      if (plDragIdx == null || plDragIdx === i) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+      ol.querySelectorAll(".drag-over").forEach((x) => x.classList.remove("drag-over"));
+      li.classList.add("drag-over");
+    });
+    li.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      const from = plDragIdx;
+      if (from == null || from === i) return;
+      const ids = currentPl.items.map((x) => x.media_id);
+      const [moved] = ids.splice(from, 1);
+      const r = li.getBoundingClientRect();
+      const after = ev.clientY >= r.top + r.height / 2;
+      let to = i + (after ? 1 : 0);
+      if (to > from) to -= 1; // учитываем удалённый элемент
+      ids.splice(Math.max(0, Math.min(ids.length, to)), 0, moved);
+      plDragIdx = null;
+      savePlaylistItems(ids);
+    });
+
     ol.appendChild(li);
   });
 }
@@ -1285,6 +1502,9 @@ async function savePlaylistItems(items) {
       body: JSON.stringify({ items }),
     });
     renderItems();
+    renderPlMeta();
+    renderAddList();
+    refreshPlaylists(); // обновить счётчики в списке слева
   } catch (e) {
     toast(e.message, true);
   }
@@ -1303,6 +1523,83 @@ function removeItem(i) {
   ids.splice(i, 1);
   savePlaylistItems(ids);
 }
+
+// Инлайн-переименование плейлиста прямо в списке слева.
+async function renamePlaylist(el, p) {
+  if (el.classList.contains("renaming")) return;
+  el.contentEditable = "true";
+  el.classList.add("renaming");
+  el.focus();
+  document.getSelection().selectAllChildren(el);
+  let done = false;
+  const finish = async (save) => {
+    if (done) return; // Enter и blur могут сработать вместе — один раз
+    done = true;
+    el.onblur = null;
+    el.onkeydown = null;
+    el.contentEditable = "false";
+    el.classList.remove("renaming");
+    const val = el.textContent.trim();
+    if (save && val && val !== p.name) {
+      try {
+        await api(`/api/playlists/${p.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: val }),
+        });
+        toast("Плейлист переименован");
+        if (currentPl && currentPl.playlist.id === p.id) {
+          currentPl.playlist.name = val;
+          $("#pl-edit-name").value = val;
+        }
+      } catch (e) {
+        toast("Не удалось переименовать: " + e.message, true);
+      }
+    }
+    refreshPlaylists();
+  };
+  el.onblur = () => finish(true);
+  el.onkeydown = (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); finish(true); }
+    if (ev.key === "Escape") { el.textContent = p.name; finish(false); }
+  };
+}
+
+// Предпросмотр плейлиста: ролики подряд в общем просмотрщике.
+function openPlaylistPreview() {
+  if (!currentPl || !currentPl.items.length) {
+    toast("Плейлист пуст — предпросматривать нечего", true);
+    return;
+  }
+  const queue = currentPl.items
+    .map((it) => media.find((x) => x.id === it.media_id))
+    .filter(Boolean);
+  if (!queue.length) { toast("Нет роликов для предпросмотра", true); return; }
+  plPreview = { queue, idx: 0 };
+  $("#video-shot").hidden = true; // снимок кадра в режиме предпросмотра не нужен
+  $("#video-modal").hidden = false;
+  playPreviewItem();
+}
+
+function playPreviewItem() {
+  const v = $("#video-player");
+  const m = plPreview.queue[plPreview.idx];
+  v.src = `/media/${m.id}/file`;
+  v.play().catch(() => {});
+}
+
+$("#pl-play").addEventListener("click", openPlaylistPreview);
+
+$("#video-player").addEventListener("ended", () => {
+  if (!plPreview) return;
+  plPreview.idx++;
+  if (plPreview.idx >= plPreview.queue.length) {
+    toast("Предпросмотр плейлиста завершён");
+    closeVideo();
+  } else {
+    playPreviewItem();
+  }
+});
 
 $("#pl-create").addEventListener("click", async () => {
   const name = $("#pl-name").value.trim();
@@ -1323,22 +1620,52 @@ $("#pl-create").addEventListener("click", async () => {
   }
 });
 
-$("#pl-save").addEventListener("click", async () => {
+// Enter в поле названия — создать плейлист.
+$("#pl-name").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") $("#pl-create").click();
+});
+
+// Имя плейлиста сохраняется автоматически: Enter или потеря фокуса.
+async function savePlName() {
   if (!currentPl) return;
   const name = $("#pl-edit-name").value.trim();
   if (!name) { toast("Название не может быть пустым", true); return; }
+  if (name === currentPl.playlist.name) return;
   try {
     await api(`/api/playlists/${currentPl.playlist.id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
     });
+    currentPl.playlist.name = name;
     toast("Сохранено");
     refreshPlaylists();
-    openPlaylist(currentPl.playlist.id);
   } catch (e) {
     toast(e.message, true);
   }
+}
+$("#pl-edit-name").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); savePlName(); }
+});
+$("#pl-edit-name").addEventListener("blur", savePlName);
+
+$("#pl-dup").addEventListener("click", async () => {
+  if (!currentPl) return;
+  try {
+    const pl = await api(`/api/playlists/${currentPl.playlist.id}/duplicate`, { method: "POST" });
+    toast(`Создана копия «${pl.name}»`);
+    currentPl = null;
+    await refreshPlaylists();
+    openPlaylist(pl.id);
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+$("#pl-clear").addEventListener("click", async () => {
+  if (!currentPl || !currentPl.items.length) return;
+  if (!(await askConfirm(`Убрать все ролики (${currentPl.items.length}) из плейлиста?`, "Очистить"))) return;
+  savePlaylistItems([]);
 });
 
 $("#pl-delete").addEventListener("click", async () => {
@@ -1354,15 +1681,30 @@ $("#pl-delete").addEventListener("click", async () => {
   }
 });
 
-$("#pl-add").addEventListener("click", async () => {
-  if (!currentPl) return;
-  const sel = $("#pl-add-media");
-  const mid = Number(sel.value);
-  if (!mid) { toast("Нет медиа для добавления — сначала загрузите ролик", true); return; }
-  const ids = currentPl.items.map((it) => it.media_id);
-  ids.push(mid);
-  savePlaylistItems(ids);
+$("#pl-add-search").addEventListener("input", (ev) => {
+  plAddQuery = ev.target.value.trim();
+  renderAddList();
 });
+
+$("#pl-add-sel").addEventListener("click", () => {
+  addItemsToPl([...plAddSel]);
+});
+
+$("#pl-add-all").addEventListener("click", () => {
+  const inPl = new Set(currentPl.items.map((it) => it.media_id));
+  addItemsToPl(media.filter((m) => !inPl.has(m.id)).map((m) => m.id));
+});
+
+async function addItemsToPl(ids) {
+  if (!currentPl || !ids.length) return;
+  const have = new Set(currentPl.items.map((it) => it.media_id));
+  const add = ids.filter((id) => !have.has(id));
+  if (!add.length) { toast("Все выбранные ролики уже в плейлисте"); return; }
+  const next = currentPl.items.map((it) => it.media_id).concat(add);
+  await savePlaylistItems(next);
+  plAddSel.clear();
+  toast(`Добавлено роликов: ${add.length}`);
+}
 
 // ---------- автообновление ----------
 

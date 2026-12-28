@@ -73,21 +73,28 @@
   <!-- Плейлисты -->
   <section id="tab-playlists" class="tab-page">
     <div class="toolbar">
-      <input type="text" id="pl-name" placeholder="Название нового плейлиста">
+      <input type="text" id="pl-name" placeholder="Название нового плейлиста" title="Enter — создать">
       <button id="pl-create" class="primary">Создать</button>
     </div>
     <div class="split">
       <ul id="pl-list" class="pl-list"></ul>
       <div id="pl-editor" class="pl-editor" hidden>
         <div class="toolbar">
-          <input type="text" id="pl-edit-name" placeholder="Название">
-          <button id="pl-save" class="primary">Сохранить</button>
-          <button id="pl-delete">Удалить</button>
+          <input type="text" id="pl-edit-name" placeholder="Название" title="Enter или потеря фокуса — сохранить имя">
+          <span id="pl-usage" class="hint"></span>
+          <span class="toolbar-spacer"></span>
+          <button id="pl-dup" title="Создать копию плейлиста вместе с очередью">⧉ Копия</button>
+          <button id="pl-play" title="Предпросмотр: ролики подряд">▶ Предпросмотр</button>
+          <button id="pl-clear" title="Убрать все ролики из очереди">Очистить</button>
+          <button id="pl-delete" class="danger">Удалить</button>
         </div>
-        <div class="toolbar">
-          <select id="pl-add-media"></select>
-          <button id="pl-add">Добавить ролик</button>
+        <p id="pl-meta" class="hint"></p>
+        <div class="toolbar pl-add-bar">
+          <input type="text" id="pl-add-search" placeholder="Поиск ролика…">
+          <button id="pl-add-sel">Добавить выбранные</button>
+          <button id="pl-add-all">Добавить все</button>
         </div>
+        <div id="pl-add-list" class="pl-add-list"></div>
         <ol id="pl-items" class="pl-items"></ol>
         <p id="pl-empty" class="hint">Плейлист пуст — добавьте ролики.</p>
       </div>

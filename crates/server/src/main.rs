@@ -94,6 +94,7 @@ async fn main() {
             "/api/playlists/{id}",
             get(api::get_playlist).put(api::update_playlist).delete(api::delete_playlist),
         )
+        .route("/api/playlists/{id}/duplicate", axum::routing::post(api::duplicate_playlist))
         // Устройства и плеер
         .route("/api/devices", get(api::list_devices))
         .route("/api/devices/{id}", put(api::update_device))

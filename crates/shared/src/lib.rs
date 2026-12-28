@@ -60,6 +60,16 @@ pub struct Media {
 pub struct Playlist {
     pub id: i64,
     pub name: String,
+    /// Сколько устройств используют этот плейлист.
+    #[serde(default)]
+    pub device_count: i64,
+    /// Количество роликов в очереди.
+    #[serde(default)]
+    pub item_count: i64,
+    /// Суммарная длительность очереди в секундах (NULL — нет роликов
+    /// или длительность неизвестна).
+    #[serde(default)]
+    pub total_duration: Option<f64>,
 }
 
 /// Плейлист вместе с элементами очереди (для дашборда и плеера).
