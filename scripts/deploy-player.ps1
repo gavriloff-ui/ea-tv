@@ -4,7 +4,7 @@
 #   .\deploy-player.ps1 -Server http://192.168.1.10:8080
 #   .\deploy-player.ps1 -Server http://192.168.1.10:8080 -InstallDir D:\EA-TV
 #
-# Что делает: копирует player.exe в каталог установки, прописывает server
+# Что делает: копирует ea-tv-player.exe в каталог установки, прописывает server
 # в config.json (device_id сохраняется, если плеер уже запускался), включает
 # автозапуск (HKCU Run) и запускает плеер.
 
@@ -14,7 +14,7 @@ param(
 
     [string]$InstallDir = "$env:LOCALAPPDATA\EA-TV",
 
-    # Откуда брать player.exe (по умолчанию — сборка из этого репозитория).
+    # Откуда брать ea-tv-player.exe (по умолчанию — сборка из этого репозитория).
     [string]$FromExe = ""
 )
 
@@ -24,23 +24,23 @@ if ($Server -notmatch '^https?://') {
     throw "Адрес сервера должен начинаться с http:// или https:// (получено: $Server)"
 }
 
-# Где искать player.exe: аргумент, затем release-, затем debug-сборка.
+# Где искать ea-tv-player.exe: аргумент, затем release-, затем debug-сборка.
 if (-not $FromExe) {
     $repo = Split-Path $PSScriptRoot -Parent
-    $FromExe = Join-Path $repo "target\release\player.exe"
+    $FromExe = Join-Path $repo "target\release\ea-tv-player.exe"
     if (-not (Test-Path $FromExe)) {
-        $FromExe = Join-Path $repo "target\debug\player.exe"
+        $FromExe = Join-Path $repo "target\debug\ea-tv-player.exe"
     }
     if (-not (Test-Path $FromExe)) {
-        throw "player.exe не найден: сначала выполните cargo build --release"
+        throw "ea-tv-player.exe не найден: сначала выполните cargo build --release"
     }
 }
 if (-not (Test-Path $FromExe)) {
-    throw "player.exe не найден: $FromExe"
+    throw "ea-tv-player.exe не найден: $FromExe"
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$dest = Join-Path $InstallDir "player.exe"
+$dest = Join-Path $InstallDir "ea-tv-player.exe"
 Copy-Item $FromExe $dest -Force
 Write-Host "Скопировано: $FromExe -> $dest"
 

@@ -3,6 +3,10 @@ name = "player"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "ea-tv-player"
+path = "src/main.rs"
+
 [dependencies]
 shared = { path = "../shared" }
 serde = { workspace = true }

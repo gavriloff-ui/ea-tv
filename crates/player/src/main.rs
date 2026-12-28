@@ -1,11 +1,11 @@
 //! EA-TV player — плеер для ТВ: fullscreen-киоск, очередь mp4, запрет сна, автозапуск.
 //!
 //! Использование:
-//!   player.exe                                — сервер и очередь из config.json
-//!   player.exe [путь_к_mp4]                   — локальный режим (или серверный, см. config.json)
-//!   player.exe --server http://ip:8080        — синхронизация с сервером
-//!   player.exe --autostart [--server URL]     — зарегистрировать автозапуск (HKCU Run)
-//!   player.exe --no-autostart                 — убрать автозапуск
+//!   ea-tv-player.exe                                — сервер и очередь из config.json
+//!   ea-tv-player.exe [путь_к_mp4]                   — локальный режим (или серверный, см. config.json)
+//!   ea-tv-player.exe --server http://ip:8080        — синхронизация с сервером
+//!   ea-tv-player.exe --autostart [--server URL]     — зарегистрировать автозапуск (HKCU Run)
+//!   ea-tv-player.exe --no-autostart                 — убрать автозапуск
 //!
 //! config.json рядом с exe: {"server": "http://...", "video": "C:\\ads\\ad.mp4"}
 //! device_id генерируется при первом запуске и дописывается в config.json.

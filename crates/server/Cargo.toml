@@ -3,6 +3,10 @@ name = "server"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "ea-tv-server"
+path = "src/main.rs"
+
 [dependencies]
 shared = { path = "../shared" }
 axum = { workspace = true }

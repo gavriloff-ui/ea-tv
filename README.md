@@ -18,14 +18,14 @@
 ## Сборка
 
 ```powershell
-cargo build --release   # server.exe и player.exe в target\release\
+cargo build --release   # ea-tv-server.exe и ea-tv-player.exe в target\release\
 cargo test              # юнит-тесты
 ```
 
 ## Сервер
 
 ```powershell
-.\target\release\server.exe
+.\target\release\ea-tv-server.exe
 ```
 
 - Дашборд: http://localhost:8080 (открывать с любого ПК в сети: http://<ip-сервера>:8080)
@@ -41,13 +41,13 @@ cargo test              # юнит-тесты
 .\scripts\deploy-player.ps1 -Server http://<ip-сервера>:8080
 ```
 
-Скрипт скопирует `player.exe`, пропишет адрес сервера в `config.json`
+Скрипт скопирует `ea-tv-player.exe`, пропишет адрес сервера в `config.json`
 рядом с exe, включит автозапуск (HKCU Run) и запустит плеер. Устройство
 появится на дашборде в течение ~5 секунд — дайте ему понятное имя и
 назначьте плейлист.
 
-Ручной запуск: `player.exe --server http://<ip>:8080 [--autostart]`.
-Локальный режим без сервера: `player.exe путь\к\ролику.mp4`.
+Ручной запуск: `ea-tv-player.exe --server http://<ip>:8080 [--autostart]`.
+Локальный режим без сервера: `ea-tv-player.exe путь\к\ролику.mp4`.
 
 - Кэш роликов: `cache/` рядом с exe; без сервера играет из кэша
 - Логи: `logs/player.log.YYYY-MM-DD` рядом с exe (хранятся 30 дней)
