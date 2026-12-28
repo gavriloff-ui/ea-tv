@@ -717,6 +717,10 @@ function probeFile(it) {
   });
 }
 
+// Нативный input[type=file] скрыт — его открывает обычная styled-кнопка,
+// чтобы не выделяться стилем из остальных элементов панели.
+$("#media-pick").addEventListener("click", () => $("#media-file").click());
+
 $("#media-file").addEventListener("change", async () => {
   const input = $("#media-file");
   const files = Array.from(input.files || []);
