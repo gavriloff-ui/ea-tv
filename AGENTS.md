@@ -3,7 +3,7 @@
 ## GitHub
 - После каждого законченного этапа (или существенного изменения) сделать
   коммит и **запушить на GitHub** (`git push`). Не оставлять незапуленной работы.
-- Репозиторий: `github.com/gavriloff-ui/ea-tv` (приватный).
+- Репозиторий: `github.com/gavriloff-ui/ea-tv` (публичный).
 - Не коммитить: `target/`, `crates/server/data/`, `crates/player/cache/`, `*.log`.
 
 ## Процесс
