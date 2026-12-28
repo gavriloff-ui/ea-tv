@@ -3,6 +3,8 @@
 ## GitHub
 - После каждого законченного этапа (или существенного изменения) сделать
   коммит и **запушить на GitHub** (`git push`). Не оставлять незапуленной работы.
+- История версий выкладывается на GitHub: bump версии в `Cargo.toml`,
+  запись в `CHANGELOG.md`, тег `vX.Y.Z` и `git push --tags` после каждого этапа.
 - Репозиторий: `github.com/gavriloff-ui/ea-tv` (публичный).
 - Не коммитить: `target/`, `crates/server/data/`, `crates/player/cache/`, `*.log`.
 

@@ -24,6 +24,14 @@ async fn index() -> axum::response::Response {
     asset_response("index.html")
 }
 
+/// GET /api/version — версия и номер сборки (для дашборда).
+async fn version() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": env!("EA_BUILD"),
+    }))
+}
+
 async fn asset(uri: axum::http::Uri) -> axum::response::Response {
     let path = uri.path().trim_start_matches('/');
     asset_response(path)
@@ -67,6 +75,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/", get(index))
+        .route("/api/version", get(version))
         // Медиа
         .route("/api/media", get(api::list_media).post(api::upload_media))
         .route("/api/media/{id}", delete(api::delete_media))

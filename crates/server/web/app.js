@@ -857,6 +857,19 @@ async function refreshAll() {
   }
 }
 
+// ---------- номер сборки ----------
+
+// Версия сервера и хэш коммита сборки — один раз при загрузке панели.
+api("/api/version")
+  .then((v) => {
+    if (v && v.version) {
+      const el = $("#version");
+      el.textContent = `v${v.version} · ${v.build}`;
+      el.title = `Версия ${v.version}, сборка из коммита ${v.build}`;
+    }
+  })
+  .catch(() => {});
+
 // Первый рендер активной вкладки + периодическое обновление раз в 3 секунды.
 Promise.all([
   api("/api/media").then((m) => (media = m)).catch(() => {}),
