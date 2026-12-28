@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS devices (
     playlist_id INTEGER REFERENCES playlists(id),
     volume      INTEGER NOT NULL DEFAULT 80,
     last_seen   TEXT,
-    status      TEXT NOT NULL DEFAULT 'offline'
+    status      TEXT NOT NULL DEFAULT 'offline',
+    screenshot_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS media (
@@ -64,5 +65,15 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
         .await?;
     // raw_sql: в одной строке несколько CREATE TABLE — query() не prepared-запрос.
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+    // Миграция: колонка screenshot_at появилась в Этапе 5.
+    let has_col: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'screenshot_at'")
+            .fetch_one(&pool)
+            .await?;
+    if has_col.0 == 0 {
+        sqlx::query("ALTER TABLE devices ADD COLUMN screenshot_at TEXT")
+            .execute(&pool)
+            .await?;
+    }
     Ok(pool)
 }

@@ -24,6 +24,9 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
 use wry::WebViewBuilderExtWindows;
 
+use shared::PlayerCommand;
+
+mod screenshot;
 mod sync;
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -36,15 +39,21 @@ pub enum SyncEvent {
     Queue(Vec<PathBuf>),
     /// Локальный ролик из config.json (локальный режим).
     LocalVideo(PathBuf),
+    /// Команда с сервера (пульт): id для ack + сама команда.
+    Command(i64, PlayerCommand),
+    /// Громкость с сервера, 0..=100.
+    Volume(u8),
 }
 
 struct App {
-    /// Конфигурация для потока синхронизации (забирается в resumed).
-    cfg_for_thread: sync::Config,
+    /// Конфигурация (нужна потоку синхронизации и для ack/скриншотов).
+    cfg: sync::Config,
     /// Прокси потока синхронизации в цикл окон.
     proxy: EventLoopProxy<SyncEvent>,
     window: Option<Window>,
     webview: Option<wry::WebView>,
+    /// Окно для BitBlt-скриншота (Win32 HWND как isize — Send-safe).
+    hwnd: Option<isize>,
 }
 
 impl ApplicationHandler<SyncEvent> for App {
@@ -60,7 +69,7 @@ impl ApplicationHandler<SyncEvent> for App {
         // HTML пишем на диск и открываем по file:// — с data:-origin Chromium
         // запрещает <video src="file://..."> («Not allowed to load local resource»).
         let html_path = std::env::temp_dir().join("ea-tv-player.html");
-        let cfg = &self.cfg_for_thread;
+        let cfg = &self.cfg;
         let initial = match (&cfg.server, &cfg.video) {
             // Сервер не задан — сразу показываем локальный ролик, если есть.
             (None, Some(video)) if video.is_file() => Some(video.clone()),
@@ -84,8 +93,15 @@ impl ApplicationHandler<SyncEvent> for App {
         window.focus_window();
 
         // Поток синхронизации шлёт очереди сюда же, в цикл окон.
-        sync::spawn(self.proxy.clone(), std::mem::take(&mut self.cfg_for_thread));
+        sync::spawn(self.proxy.clone(), self.cfg.clone());
 
+        // HWND окна — для GDI-скриншота (BitBlt работает из любого потока).
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(h) = window.window_handle() {
+            if let RawWindowHandle::Win32(w) = h.as_raw() {
+                self.hwnd = Some(w.hwnd.get());
+            }
+        }
         self.window = Some(window);
         self.webview = Some(webview);
     }
@@ -115,19 +131,74 @@ impl ApplicationHandler<SyncEvent> for App {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: SyncEvent) {
-        let paths = match event {
-            SyncEvent::Queue(paths) => paths,
-            SyncEvent::LocalVideo(video) => vec![video],
-        };
-        if paths.is_empty() {
-            // Пустая очередь — не трогаем то, что уже играет.
-            return;
+        match event {
+            SyncEvent::Queue(paths) => {
+                if paths.is_empty() {
+                    // Пустая очередь — не трогаем то, что уже играет.
+                    return;
+                }
+                let urls: Vec<String> = paths.iter().map(|p| file_url(p)).collect();
+                let js = format!("setQueue({})", serde_json::to_string(&urls).unwrap_or_default());
+                self.eval_js(&js);
+            }
+            SyncEvent::LocalVideo(video) => {
+                let urls = vec![file_url(&video)];
+                let js = format!("setQueue({})", serde_json::to_string(&urls).unwrap_or_default());
+                self.eval_js(&js);
+            }
+            SyncEvent::Volume(vol) => {
+                self.eval_js(&format!("setVolume({vol})"));
+            }
+            SyncEvent::Command(id, cmd) => {
+                // JS-команды выполняем сразу (webview — не Send), ack и
+                // скриншот уводим в поток, чтобы не блокировать цикл окон.
+                let js = match &cmd {
+                    PlayerCommand::Play | PlayerCommand::Resume => Some("if (v.paused) v.play();".to_string()),
+                    PlayerCommand::Pause => Some("v.pause();".to_string()),
+                    PlayerCommand::Next => Some("qi = (qi + 1) % Math.max(queue.length, 1); playCurrent();".to_string()),
+                    PlayerCommand::Volume { value } => Some(format!("setVolume({value})")),
+                    PlayerCommand::Reload => Some("location.reload();".to_string()),
+                    PlayerCommand::Screenshot => None,
+                };
+                if let Some(js) = js {
+                    self.eval_js(&js);
+                }
+                let (server, device_id, hwnd_raw) = (
+                    self.cfg.server.clone(),
+                    self.cfg.device_id.clone().unwrap_or_default(),
+                    self.hwnd,
+                );
+                std::thread::Builder::new()
+                    .name("command".into())
+                    .spawn(move || {
+                        let result: anyhow::Result<()> = match (&server, &cmd) {
+                            (Some(server), PlayerCommand::Screenshot) => match hwnd_raw {
+                                Some(h) => sync::screenshot_and_upload(server, &device_id, h),
+                                None => Err(anyhow::anyhow!("нет hwnd")),
+                            },
+                            _ => Ok(()),
+                        };
+                        if let Some(server) = &server {
+                            sync::ack(
+                                server,
+                                &device_id,
+                                id,
+                                result.is_ok(),
+                                result.err().map(|e| e.to_string()),
+                            );
+                        }
+                    })
+                    .ok();
+            }
         }
-        let urls: Vec<String> = paths.iter().map(|p| file_url(p)).collect();
-        let js = format!("setQueue({})", serde_json::to_string(&urls).unwrap_or_default());
+    }
+}
+
+impl App {
+    fn eval_js(&self, js: &str) {
         if let Some(wv) = &self.webview {
-            if let Err(e) = wv.evaluate_script(&js) {
-                eprintln!("EA-TV: не удалось обновить очередь: {e}");
+            if let Err(e) = wv.evaluate_script(js) {
+                eprintln!("EA-TV: не удалось выполнить JS: {e}");
             }
         }
     }
@@ -197,10 +268,11 @@ fn main() -> anyhow::Result<()> {
 
     let event_loop = EventLoop::<SyncEvent>::with_user_event().build()?;
     let mut app = App {
-        cfg_for_thread: std::mem::take(&mut cfg),
+        cfg,
         proxy: event_loop.create_proxy(),
         window: None,
         webview: None,
+        hwnd: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -315,6 +387,9 @@ fn player_html(initial: Option<&Path>) -> String {
 
   // Конец ролика — следующий в очереди (по кругу).
   v.addEventListener('ended', () => {{ qi = (qi + 1) % Math.max(queue.length, 1); playCurrent(); }});
+
+  // Пульт с сервера: вызывается из Rust (evaluate_script).
+  function setVolume(x) {{ v.volume = Math.min(1, Math.max(0, x / 100)); }}
 
   v.addEventListener('error', () => {{
     const m = v.error;

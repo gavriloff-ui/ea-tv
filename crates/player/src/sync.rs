@@ -18,7 +18,7 @@ use crate::SyncEvent;
 const POLL: Duration = Duration::from_secs(5);
 
 /// Конфигурация плеера: config.json рядом с exe (+ переопределение аргументами).
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     /// Адрес сервера, например "http://192.168.1.10:8080". None — локальный режим.
     pub server: Option<String>,
@@ -74,9 +74,10 @@ pub fn spawn(proxy: EventLoopProxy<SyncEvent>, cfg: Config) {
         .name("sync".into())
         .spawn(move || {
             let mut last_sig: Option<String> = None;
+            let mut last_vol: Option<u8> = None;
             loop {
                 let sig = match &cfg.server {
-                    Some(url) => poll_server(&proxy, url, &cfg, &mut last_sig),
+                    Some(url) => poll_server(&proxy, url, &cfg, &mut last_sig, &mut last_vol),
                     None => {
                         // Локальный режим: один раз отдать видео из конфига.
                         if let Some(video) = &cfg.video {
@@ -101,12 +102,24 @@ fn poll_server(
     server: &str,
     cfg: &Config,
     last_sig: &mut Option<String>,
+    last_vol: &mut Option<u8>,
 ) -> Option<String> {
     let device_id = cfg.device_id.clone().unwrap_or_default();
     let result = fetch_state(server, &device_id);
 
     match result {
         Ok(state) => {
+            // Команды с сервера (пульт): пересылаем в цикл окон, там выполнится
+            // и уйдёт ack.
+            for pc in state.commands {
+                let _ = proxy.send_event(SyncEvent::Command(pc.id, pc.command));
+            }
+            // Громкость с сервера — применяем при изменении.
+            if *last_vol != Some(state.volume) {
+                *last_vol = Some(state.volume);
+                let _ = proxy.send_event(SyncEvent::Volume(state.volume));
+            }
+
             let queue = match &state.playlist {
                 Some(detail) => {
                     save_queue(&detail.items.iter().map(|i| i.media_id).collect::<Vec<_>>());
@@ -226,6 +239,42 @@ fn cached_queue() -> Option<Vec<PathBuf>> {
     } else {
         Some(paths)
     }
+}
+
+/// Сообщить серверу результат выполнения команды (ack).
+pub fn ack(server: &str, device_id: &str, command_id: i64, ok: bool, error: Option<String>) {
+    let body = shared::AckCommand {
+        device_id: device_id.to_string(),
+        command_id,
+        ok,
+        error,
+    };
+    let value = match serde_json::to_value(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("EA-TV: ack команды {command_id}: {e}");
+            return;
+        }
+    };
+    let res = ureq::post(&format!("{server}/api/player/ack"))
+        .timeout(Duration::from_secs(10))
+        .send_json(value);
+    if let Err(e) = res {
+        eprintln!("EA-TV: ack команды {command_id} не ушёл: {e}");
+    }
+}
+
+/// Снять скриншот экрана и отправить его на сервер.
+/// `hwnd_raw` — числовое значение Win32 HWND (Send-safe представление).
+#[cfg(windows)]
+pub fn screenshot_and_upload(server: &str, device_id: &str, hwnd_raw: isize) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::HWND;
+    let bmp = crate::screenshot::capture_window_bmp(HWND(hwnd_raw as *mut _), 640)?;
+    ureq::post(&format!("{server}/api/player/screenshot?device={device_id}"))
+        .timeout(Duration::from_secs(30))
+        .set("Content-Type", "image/bmp")
+        .send_bytes(&bmp)?;
+    Ok(())
 }
 
 /// Запомнить список media_id текущей очереди (для оффлайн-режима).

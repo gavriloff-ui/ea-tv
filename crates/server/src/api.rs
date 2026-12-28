@@ -12,8 +12,8 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use shared::{
-    AckCommand, Device, Heartbeat, Media, PendingCommand, PlayerStateResponse, PlayerStatus,
-    Playlist, PlaylistDetail, PlaylistItem,
+    AckCommand, Device, Heartbeat, Media, PendingCommand, PlayerCommand, PlayerStateResponse,
+    PlayerStatus, Playlist, PlaylistDetail, PlaylistItem,
 };
 
 use crate::media;
@@ -384,6 +384,7 @@ struct DeviceRow {
     volume: i64,
     last_seen: Option<String>,
     status: String,
+    screenshot_at: Option<String>,
 }
 
 impl From<DeviceRow> for Device {
@@ -401,6 +402,7 @@ impl From<DeviceRow> for Device {
                 "error" => PlayerStatus::Error,
                 _ => PlayerStatus::Offline,
             },
+            screenshot_at: r.screenshot_at,
         }
     }
 }
@@ -426,7 +428,7 @@ async fn upsert_device(pool: &SqlitePool, id: &str, ip: Option<&str>) -> Result<
 /// GET /api/devices
 pub async fn list_devices(State(state): State<AppState>) -> Result<Json<Vec<Device>>, ApiError> {
     let rows = sqlx::query_as::<_, DeviceRow>(
-        "SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices ORDER BY name",
+        "SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices ORDER BY name",
     )
     .fetch_all(&state.pool)
     .await
@@ -447,7 +449,7 @@ pub async fn assign_playlist(
     Json(body): Json<AssignPlaylist>,
 ) -> Result<Json<Device>, ApiError> {
     let device: Option<DeviceRow> =
-        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices WHERE id = ?")
+        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices WHERE id = ?")
             .bind(&id)
             .fetch_optional(&state.pool)
             .await
@@ -471,7 +473,7 @@ pub async fn assign_playlist(
             .map_err(internal)?;
     }
     let row: DeviceRow =
-        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices WHERE id = ?")
+        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices WHERE id = ?")
             .bind(&id)
             .fetch_one(&state.pool)
             .await
@@ -522,7 +524,7 @@ pub async fn update_device(
             .map_err(internal)?;
     }
     let row: DeviceRow =
-        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices WHERE id = ?")
+        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices WHERE id = ?")
             .bind(&id)
             .fetch_one(&state.pool)
             .await
@@ -573,7 +575,18 @@ pub async fn player_state(
         })
         .collect();
 
-    Ok(Json(PlayerStateResponse { playlist, commands }))
+    let volume: Option<(i64,)> =
+        sqlx::query_as("SELECT volume FROM devices WHERE id = ?")
+            .bind(&q.device)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+
+    Ok(Json(PlayerStateResponse {
+        playlist,
+        commands,
+        volume: volume.map(|(v,)| v as u8).unwrap_or(80),
+    }))
 }
 
 async fn fetch_device_playlist(
@@ -630,4 +643,102 @@ pub async fn ack_command(
         return Err((StatusCode::NOT_FOUND, "команда не найдена".into()));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- пульт и мониторинг (Этап 5) ----------
+
+/// POST /api/devices/{id}/command — поставить команду плееру
+/// (play/pause/next/volume/reload/screenshot). Плеер заберёт её при
+/// ближайшем опросе состояния (~5 секунд).
+pub async fn send_command(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(command): Json<PlayerCommand>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "устройство не найдено".into()));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let res = sqlx::query(
+        "INSERT INTO commands (device_id, command, status, created_at) VALUES (?, ?, 'pending', ?)",
+    )
+    .bind(&id)
+    .bind(serde_json::to_string(&command).map_err(internal)?)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(internal)?;
+    Ok(Json(serde_json::json!({ "command_id": res.last_insert_rowid() })))
+}
+
+/// POST /api/player/screenshot?device=<id> — плеер присылает BMP-скриншот
+/// своего экрана (тело запроса — байты изображения).
+pub async fn upload_screenshot(
+    State(state): State<AppState>,
+    Query(q): Query<StateQuery>,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ApiError> {
+    if body.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "пустое изображение".into()));
+    }
+    // Скриншот 1080p 24-бит — ~6 МБ; 32 МБ заведомо достаточно с запасом.
+    if body.len() > 32 * 1024 * 1024 {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "изображение слишком большое".into()));
+    }
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM devices WHERE id = ?")
+            .bind(&q.device)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "устройство не найдено".into()));
+    }
+
+    let dir = state.data_dir.join("screenshots");
+    std::fs::create_dir_all(&dir).map_err(internal)?;
+    // Имя файла из id устройства — экранируем недопустимые символы.
+    let safe_id: String = q
+        .device
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("{safe_id}.bmp"));
+    let part = dir.join(format!("{safe_id}.bmp.part"));
+    std::fs::write(&part, &body).map_err(internal)?;
+    std::fs::rename(&part, &path).map_err(internal)?;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query("UPDATE devices SET screenshot_at = ? WHERE id = ?")
+        .bind(&now)
+        .bind(&q.device)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET /api/devices/{id}/screenshot — последний скриншот экрана устройства.
+pub async fn get_screenshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let path = state.data_dir.join("screenshots").join(format!("{safe_id}.bmp"));
+    let bytes = std::fs::read(&path)
+        .map_err(|_| (StatusCode::NOT_FOUND, "скриншот ещё не снят".into()))?;
+    Ok(Response::builder()
+        .header("Content-Type", "image/bmp")
+        .header("Cache-Control", "no-store")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "ошибка").into_response()))
 }

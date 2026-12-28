@@ -145,3 +145,11 @@ button.icon { padding: 4px 10px; }
 [contenteditable="true"] { outline: 1px solid var(--accent); border-radius: 4px; padding: 2px 6px; }
 
 progress { width: 140px; height: 10px; }
+/* Этап 5: пульт и скриншоты */
+.vol-slider { width: 90px; vertical-align: middle; }
+.vol-val { margin-left: 6px; display: inline-block; min-width: 24px; }
+.remote { white-space: nowrap; }
+.remote .icon { padding: 2px 6px; margin-right: 2px; }
+.shot-cell { width: 120px; }
+img.shot { width: 112px; border: 1px solid var(--muted); border-radius: 4px; cursor: zoom-in; display: block; }
+img.shot:hover { border-color: var(--accent); }

@@ -86,7 +86,7 @@ async function refreshDevices() {
     const body = $("#devices-body");
     body.innerHTML = "";
     if (!devices.length) {
-      body.innerHTML = '<tr><td colspan="6" class="hint">Устройств пока нет — запустите плеер на ПК с ТВ.</td></tr>';
+      body.innerHTML = '<tr><td colspan="8" class="hint">Устройств пока нет — запустите плеер на ПК с ТВ.</td></tr>';
       return;
     }
     for (const d of devices) {
@@ -103,7 +103,74 @@ async function refreshDevices() {
       status.lastChild.textContent = STATUS_RU[d.status] || d.status;
 
       const vol = document.createElement("td");
-      vol.textContent = d.volume;
+      const volRange = document.createElement("input");
+      volRange.type = "range";
+      volRange.min = "0";
+      volRange.max = "100";
+      volRange.value = String(d.volume);
+      volRange.className = "vol-slider";
+      const volVal = document.createElement("span");
+      volVal.className = "vol-val";
+      volVal.textContent = String(d.volume);
+      volRange.addEventListener("input", () => (volVal.textContent = volRange.value));
+      volRange.addEventListener("change", async () => {
+        try {
+          await api(`/api/devices/${encodeURIComponent(d.id)}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ volume: Number(volRange.value) }),
+          });
+          toast(`Громкость: ${volRange.value} — плеер подхватит за ~5 секунд`);
+        } catch (e) {
+          toast("Не удалось изменить громкость: " + e.message, true);
+        }
+      });
+      vol.append(volRange, volVal);
+
+      // Пульт: play/pause/next/reload/screenshot.
+      const ctrl = document.createElement("td");
+      ctrl.className = "remote";
+      const mkBtn = (label, title, cmd) => {
+        const b = document.createElement("button");
+        b.className = "icon";
+        b.textContent = label;
+        b.title = title;
+        b.addEventListener("click", async () => {
+          try {
+            await api(`/api/devices/${encodeURIComponent(d.id)}/command`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(cmd),
+            });
+            toast(`«${title}» — плеер выполнит за ~5 секунд`);
+            if (cmd.type === "screenshot") setTimeout(refreshDevices, 6000);
+          } catch (e) {
+            toast(e.message, true);
+          }
+        });
+        return b;
+      };
+      ctrl.append(
+        mkBtn("⏸", "Пауза", { type: "pause" }),
+        mkBtn("▶", "Играть", { type: "play" }),
+        mkBtn("⏭", "Следующий ролик", { type: "next" }),
+        mkBtn("⟳", "Перезагрузка", { type: "reload" }),
+        mkBtn("📷", "Снимок экрана", { type: "screenshot" }),
+      );
+
+      // Миниатюра последнего скриншота (cache-bust по screenshot_at).
+      const shot = document.createElement("td");
+      shot.className = "shot-cell";
+      if (d.screenshot_at) {
+        const img = document.createElement("img");
+        img.className = "shot";
+        img.src = `/api/devices/${encodeURIComponent(d.id)}/screenshot?t=${encodeURIComponent(d.screenshot_at)}`;
+        img.title = `Снимок от ${fmtTime(d.screenshot_at)} — клик, чтобы открыть`;
+        img.addEventListener("click", () => window.open(img.src, "_blank"));
+        shot.appendChild(img);
+      } else {
+        shot.innerHTML = '<span class="hint">нет снимка</span>';
+      }
 
       // Назначение плейлиста — выпадающий список.
       const plCell = document.createElement("td");
@@ -143,6 +210,8 @@ async function refreshDevices() {
         vol,
         status,
         document.createElement("td").appendChild(document.createTextNode(fmtTime(d.last_seen))).parentNode,
+        ctrl,
+        shot,
       );
       body.appendChild(tr);
     }

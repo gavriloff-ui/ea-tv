@@ -27,6 +27,8 @@ pub struct Device {
     /// Время последнего heartbeat (ISO-8601), пока строкой.
     pub last_seen: Option<String>,
     pub status: PlayerStatus,
+    /// Время последнего снятого скриншота экрана (ISO-8601), если есть.
+    pub screenshot_at: Option<String>,
 }
 
 /// Медиафайл — рекламный ролик.
@@ -102,6 +104,8 @@ pub struct PlayerStateResponse {
     /// Назначенный плейлист (None — плейлист не назначен).
     pub playlist: Option<PlaylistDetail>,
     pub commands: Vec<PendingCommand>,
+    /// Громкость устройства — плеер применяет её при старте и после изменений.
+    pub volume: u8,
 }
 
 /// Результат выполнения команды (`POST /api/player/ack`).
