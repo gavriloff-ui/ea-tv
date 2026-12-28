@@ -1,0 +1,83 @@
+//! Общие типы и контракт API между сервером и плеером (EA-TV).
+
+use serde::{Deserialize, Serialize};
+
+/// Состояние плеера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerStatus {
+    Playing,
+    Idle,
+    Error,
+    Offline,
+}
+
+/// Устройство — плеер на ПК с ТВ.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Device {
+    /// Уникальный идентификатор плеера (guid).
+    pub id: String,
+    /// Человекочитаемое имя ("ТВ-касса 1", "Витрина"...).
+    pub name: String,
+    pub ip: Option<String>,
+    /// Назначенный плейлист, если есть.
+    pub playlist_id: Option<i64>,
+    /// Громкость 0..=100.
+    pub volume: u8,
+    /// Время последнего heartbeat (ISO-8601), пока строкой.
+    pub last_seen: Option<String>,
+    pub status: PlayerStatus,
+}
+
+/// Медиафайл — рекламный ролик.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Media {
+    pub id: i64,
+    /// Оригинальное имя файла.
+    pub filename: String,
+    /// Имя файла на диске сервера.
+    pub stored_name: String,
+    pub size: i64,
+    /// Длительность в секундах, если известна.
+    pub duration: Option<f64>,
+    /// Время загрузки (ISO-8601).
+    pub uploaded_at: String,
+}
+
+/// Плейлист — именованная очередь роликов.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Playlist {
+    pub id: i64,
+    pub name: String,
+}
+
+/// Элемент плейлиста: позиция ролика в очереди.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistItem {
+    pub id: i64,
+    pub playlist_id: i64,
+    pub media_id: i64,
+    pub position: i32,
+}
+
+/// Команда плееру с сервера.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PlayerCommand {
+    Play,
+    Pause,
+    Resume,
+    Next,
+    Volume { value: u8 },
+    Reload,
+    Screenshot,
+}
+
+/// Heartbeat плеера: статус + что сейчас играет.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub device_id: String,
+    pub status: PlayerStatus,
+    pub current_media: Option<i64>,
+    pub error: Option<String>,
+}

@@ -1,0 +1,9 @@
+[package]
+name = "player"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+shared = { path = "../shared" }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
