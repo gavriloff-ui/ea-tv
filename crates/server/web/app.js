@@ -290,7 +290,19 @@ function sortedMedia() {
   return arr;
 }
 
-function renderMedia() {
+let lastMediaSig = null; // подпись данных: перерисовываем таблицу только при изменениях
+
+function renderMedia(force = false) {
+  // Таблица перерисывается раз в 3 сек автообновлением; если данные не
+  // изменились — DOM не трогаем, чтобы клики (в т.ч. «Удалить») не
+  // промахивались между mousedown и mouseup из-за подмены элементов.
+  const sig = JSON.stringify(sortedMedia().map((m) => [m.id, m.filename, m.size, m.duration, m.uploaded_at]));
+  if (!force && sig === lastMediaSig) {
+    updateSelUi();
+    return;
+  }
+  lastMediaSig = sig;
+
   // Индикаторы сортировки в заголовках.
   document.querySelectorAll("#tab-media th.sortable").forEach((th) => {
     const on = th.dataset.key === mediaSort.key;

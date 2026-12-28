@@ -48,6 +48,8 @@ fn asset_response(path: &str) -> axum::response::Response {
             };
             axum::response::Response::builder()
                 .header("Content-Type", mime)
+                // Панель часто обновляется — браузер не должен кешировать старую JS/HTML.
+                .header("Cache-Control", "no-cache")
                 .body(axum::body::Body::from(file.data.into_owned()))
                 .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
         }
