@@ -313,7 +313,7 @@ function renderMedia(force = false) {
   const body = $("#media-body");
   body.innerHTML = "";
   if (!media.length) {
-    body.innerHTML = '<tr><td colspan="7" class="hint">Библиотека пуста — загрузите mp4-ролик.</td></tr>';
+    body.innerHTML = '<tr><td colspan="8" class="hint">Библиотека пуста — загрузите mp4-ролик.</td></tr>';
   }
   for (const m of sortedMedia()) {
     const tr = document.createElement("tr");
@@ -338,6 +338,17 @@ function renderMedia(force = false) {
 
     const idCell = document.createElement("td");
     idCell.textContent = m.id;
+    const thumbCell = document.createElement("td");
+    thumbCell.className = "thumb-col";
+    const img = document.createElement("img");
+    img.className = "thumb";
+    img.loading = "lazy";
+    img.alt = "";
+    img.dataset.thumbId = m.id;
+    img.src = `/media/${m.id}/thumb`;
+    // Нет миниатюры на сервере — снимем кадр из видео и сохраним (лениво).
+    img.addEventListener("error", () => ensureThumb(m.id), { once: true });
+    thumbCell.appendChild(img);
     const name = document.createElement("td");
     name.textContent = m.filename;
     name.title = m.filename;
@@ -365,7 +376,7 @@ function renderMedia(force = false) {
     });
     acts.append(play, del);
 
-    tr.append(chk, idCell, name, size, dur, up, acts);
+    tr.append(chk, idCell, thumbCell, name, size, dur, up, acts);
     body.appendChild(tr);
   }
 
@@ -479,6 +490,99 @@ document.addEventListener("keydown", (ev) => {
   if (!$("#video-modal").hidden) closeVideo();
 });
 
+// ---------- миниатюры в библиотеке ----------
+// Сервер хранит миниатюры в data/thumbs/<id>.jpg. У новых роликов кадр
+// снимается при выборе файла (см. probeFile/uploadOne). Для старых он
+// снимается лениво: браузер открывает видео (Range-запросы), ловит кадр
+// на canvas и отправляет на сервер. Не более THUMB_PARALLEL одновременно;
+// неудача не повторяется до перезагрузки страницы.
+
+const thumbPending = [];        // id в очереди
+const thumbActive = new Set();  // id сейчас генерируются
+const thumbHandled = new Set(); // id уже обработан (успех или ошибка)
+const THUMB_PARALLEL = 2;
+
+function ensureThumb(id) {
+  if (thumbHandled.has(id)) return;
+  thumbHandled.add(id);
+  if (thumbActive.size < THUMB_PARALLEL) startThumb(id);
+  else thumbPending.push(id);
+}
+
+function nextThumb() {
+  const id = thumbPending.shift();
+  if (id != null) startThumb(id);
+}
+
+function startThumb(id) {
+  thumbActive.add(id);
+  const video = document.createElement("video");
+  video.preload = "metadata";
+  video.muted = true;
+  let settled = false;
+  const finish = (ok) => {
+    if (settled) return;
+    settled = true;
+    video.removeAttribute("src");
+    video.load();
+    thumbActive.delete(id);
+    if (!ok) {
+      // Не вышло — показываем заглушку вместо картинки.
+      const img = document.querySelector(`img.thumb[data-thumb-id="${id}"]`);
+      if (img) {
+        const ph = document.createElement("div");
+        ph.className = "thumb placeholder";
+        ph.textContent = "🎬";
+        img.replaceWith(ph);
+      }
+    }
+    nextThumb();
+  };
+  video.onloadedmetadata = () => {
+    try {
+      video.currentTime = Math.min(1, (video.duration || 2) * 0.25);
+    } catch {
+      finish(false);
+    }
+  };
+  video.onseeked = async () => {
+    try {
+      const c = document.createElement("canvas");
+      const w = 320;
+      const ratio = video.videoWidth ? w / video.videoWidth : 1;
+      c.width = w;
+      c.height = Math.max(1, Math.round((video.videoHeight || 180) * ratio));
+      c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+      const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.72));
+      if (!blob) return finish(false);
+      const r = await fetch(`/api/media/${id}/thumb`, {
+        method: "POST",
+        headers: { "Content-Type": "image/jpeg" },
+        body: blob,
+      });
+      if (!r.ok) return finish(false);
+      const img = document.querySelector(`img.thumb[data-thumb-id="${id}"]`);
+      if (img) img.src = `/media/${id}/thumb?v=${Date.now()}`;
+      finish(true);
+    } catch {
+      finish(false);
+    }
+  };
+  video.onerror = () => finish(false);
+  setTimeout(() => finish(false), 20000); // страховка от зависшей загрузки
+  video.src = `/media/${id}/file`;
+}
+
+// dataURL -> Blob (отправка миниатюры с canvas на сервер).
+function dataUrlToBlob(dataUrl) {
+  const comma = dataUrl.indexOf(",");
+  const mime = dataUrl.slice(5, comma).split(";")[0] || "image/jpeg";
+  const bin = atob(dataUrl.slice(comma + 1));
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+
 // ---------- очередь загрузки ----------
 // Каждый выбранный файл показывается карточкой: миниатюра, имя, размер,
 // длительность (берётся из метаданных видео в браузере), прогресс загрузки.
@@ -589,12 +693,12 @@ function probeFile(it) {
       video.onseeked = () => {
         try {
           const c = document.createElement("canvas");
-          const w = 160;
+          const w = 320; // как при ленивой генерации: хватит и для таблицы, и для очереди
           const ratio = video.videoWidth ? w / video.videoWidth : 1;
           c.width = w;
-          c.height = Math.max(1, Math.round((video.videoHeight || 90) * ratio));
+          c.height = Math.max(1, Math.round((video.videoHeight || 180) * ratio));
           c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
-          it.thumb = c.toDataURL("image/jpeg", 0.6);
+          it.thumb = c.toDataURL("image/jpeg", 0.72);
         } catch {
           it.thumb = null; // защищённые/битые файлы — просто без картинки
         }
@@ -684,6 +788,20 @@ function uploadOne(it) {
       it.xhr = null;
       if (xhr.status >= 200 && xhr.status < 300) {
         it.status = "done";
+        // Кадр, снятый при выборе файла, отправляем на сервер — тогда
+        // превью появится в списке библиотеки сразу.
+        if (it.thumb) {
+          try {
+            const saved = JSON.parse(xhr.responseText);
+            if (saved && saved.id != null) {
+              fetch(`/api/media/${saved.id}/thumb`, {
+                method: "POST",
+                headers: { "Content-Type": "image/jpeg" },
+                body: dataUrlToBlob(it.thumb),
+              }).catch(() => {});
+            }
+          } catch { /* без миниатюры — не критично */ }
+        }
         resolve(null);
       } else {
         let msg = "HTTP " + xhr.status;

@@ -25,6 +25,11 @@ pub fn media_path(data_dir: &Path, stored_name: &str) -> PathBuf {
     data_dir.join("media").join(stored_name)
 }
 
+/// Путь к миниатюре ролика: `data/thumbs/<id>.jpg` (ключ — id из БД).
+pub fn thumb_path(data_dir: &Path, id: i64) -> PathBuf {
+    data_dir.join("thumbs").join(format!("{id}.jpg"))
+}
+
 /// Минимум свободного места на диске сервера для загрузки медиа.
 pub const MIN_FREE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 

@@ -215,7 +215,60 @@ pub async fn delete_media(
         .await
         .map_err(internal)?;
     let _ = tokio::fs::remove_file(media::media_path(&state.data_dir, &row.stored_name)).await;
+    let _ = tokio::fs::remove_file(media::thumb_path(&state.data_dir, id)).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/media/:id/thumb — миниатюра ролика (тело запроса — байты JPEG).
+/// Снимает кадр браузер: при загрузке файла и лениво для старых роликов.
+pub async fn put_media_thumb(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ApiError> {
+    if body.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "пустое изображение".into()));
+    }
+    // Миниатюра 320px JPEG — десятки килобайт; 2 МБ заведомо с запасом.
+    if body.len() > 2 * 1024 * 1024 {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "изображение слишком большое".into()));
+    }
+    // Проверяем сигнатуру JPEG (FF D8 FF) — сохраняем только изображение.
+    if body.len() < 3 || body[0] != 0xFF || body[1] != 0xD8 || body[2] != 0xFF {
+        return Err((StatusCode::BAD_REQUEST, "ожидался JPEG".into()));
+    }
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM media WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "медиа не найдена".into()));
+    }
+
+    let dir = state.data_dir.join("thumbs");
+    std::fs::create_dir_all(&dir).map_err(internal)?;
+    let path = media::thumb_path(&state.data_dir, id);
+    // Пишем через .part + rename, чтобы не отдать браузеру недописанный файл.
+    let part = state.data_dir.join("thumbs").join(format!("{id}.jpg.part"));
+    std::fs::write(&part, &body).map_err(internal)?;
+    std::fs::rename(&part, &path).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET /media/:id/thumb — миниатюра ролика (404, если ещё не снята).
+pub async fn get_media_thumb(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    let path = media::thumb_path(&state.data_dir, id);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, "миниатюра не найдена").into_response();
+    };
+    Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "image/jpeg")
+        // Ключ — id ролика; файл переснимается только при повторной загрузке.
+        .header(axum::http::header::CACHE_CONTROL, "public, max-age=86400")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "ошибка").into_response())
 }
 
 /// GET /media/:id/file — раздача видео (Range поддерживается).
