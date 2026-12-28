@@ -7,3 +7,6 @@ edition.workspace = true
 shared = { path = "../shared" }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+wry = "0.58.2"
+windows = { version = "0.101.0", features = ["Win32_System_Power"] }
+winit = "0.30"
