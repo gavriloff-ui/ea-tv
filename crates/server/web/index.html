@@ -42,24 +42,32 @@
       <button id="media-upload" class="primary" disabled>Загрузить</button>
       <button id="media-clear" hidden>Очистить</button>
       <button id="media-del-selected" class="danger" hidden>Удалить выбранные</button>
+      <span class="toolbar-spacer"></span>
+      <input type="search" id="media-search" placeholder="Поиск по имени…">
+      <button id="media-view" title="Переключить вид библиотеки">▦ Плитки</button>
     </div>
+    <p class="hint drop-hint">Можно перетащить mp4-файлы прямо в это окно. Клик по имени
+    ролика — переименовать; «⬇» — скачать оригинал.</p>
     <div id="media-stats" class="stats" hidden></div>
     <ul id="upload-queue" class="upload-queue" hidden></ul>
-    <table>
-      <thead>
-        <tr>
-          <th class="chk-col"><input type="checkbox" id="media-check-all" title="Выбрать все"></th>
-          <th class="sortable" data-key="id" title="Сортировать">#</th>
-          <th title="Превью"></th>
-          <th class="sortable" data-key="filename" title="Сортировать">Файл</th>
-          <th class="sortable" data-key="size" title="Сортировать">Размер</th>
-          <th class="sortable" data-key="duration" title="Сортировать">Длительность</th>
-          <th class="sortable" data-key="uploaded_at" title="Сортировать">Загружен</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody id="media-body"></tbody>
-    </table>
+    <div id="media-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="chk-col"><input type="checkbox" id="media-check-all" title="Выбрать все"></th>
+            <th class="sortable" data-key="id" title="Сортировать">#</th>
+            <th title="Превью"></th>
+            <th class="sortable" data-key="filename" title="Сортировать">Файл</th>
+            <th class="sortable" data-key="size" title="Сортировать">Размер</th>
+            <th class="sortable" data-key="duration" title="Сортировать">Длительность</th>
+            <th class="sortable" data-key="uploaded_at" title="Сортировать">Загружен</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="media-body"></tbody>
+      </table>
+    </div>
+    <div id="media-grid" class="media-grid" hidden></div>
   </section>
 
   <!-- Плейлисты -->
@@ -91,6 +99,7 @@
 <div id="video-modal" class="modal" hidden>
   <div class="modal-box">
     <video id="video-player" controls autoplay playsinline></video>
+    <button id="video-shot" title="Сохранить текущий кадр как миниатюру ролика">📷 Миниатюра из кадра</button>
     <button id="video-close" title="Закрыть (Esc)">×</button>
   </div>
 </div>
@@ -100,6 +109,16 @@
     <div class="confirm-actions">
       <button id="confirm-no">Отмена</button>
       <button id="confirm-yes">Удалить</button>
+    </div>
+  </div>
+</div>
+<div id="dup-modal" class="modal confirm-layer" hidden>
+  <div class="confirm-box">
+    <div id="dup-text" class="confirm-text"></div>
+    <div class="confirm-actions">
+      <button id="dup-cancel">Отмена</button>
+      <button id="dup-anyway">Загрузить всё равно</button>
+      <button id="dup-skip" class="primary">Пропустить дубликаты</button>
     </div>
   </div>
 </div>

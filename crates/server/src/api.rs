@@ -39,8 +39,18 @@ struct MediaRow {
     stored_name: String,
     size: i64,
     duration: Option<f64>,
+    width: Option<i64>,
+    height: Option<i64>,
     uploaded_at: String,
+    #[sqlx(default)]
+    playlist_count: i64,
 }
+
+/// SELECT всех полей media + счётчик ссылок в плейлистах.
+const MEDIA_SELECT: &str = "SELECT m.id, m.filename, m.stored_name, m.size, m.duration, \
+     m.width, m.height, m.uploaded_at, \
+     (SELECT COUNT(*) FROM playlist_items pi WHERE pi.media_id = m.id) AS playlist_count \
+     FROM media m";
 
 impl From<MediaRow> for Media {
     fn from(r: MediaRow) -> Self {
@@ -50,6 +60,9 @@ impl From<MediaRow> for Media {
             stored_name: r.stored_name,
             size: r.size,
             duration: r.duration,
+            width: r.width,
+            height: r.height,
+            playlist_count: r.playlist_count,
             uploaded_at: r.uploaded_at,
         }
     }
@@ -57,29 +70,35 @@ impl From<MediaRow> for Media {
 
 /// GET /api/media
 pub async fn list_media(State(state): State<AppState>) -> Result<Json<Vec<Media>>, ApiError> {
-    let rows = sqlx::query_as::<_, MediaRow>(
-        "SELECT id, filename, stored_name, size, duration, uploaded_at FROM media ORDER BY id",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
+    let rows = sqlx::query_as::<_, MediaRow>(&format!("{MEDIA_SELECT} ORDER BY m.id"))
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal)?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
 /// POST /api/media — multipart-загрузка, поле `file`.
+
+/// Размер кадра: целое 1…16384 пикселей (всё остальное — «неизвестно»).
+fn parse_dim(text: &str) -> Option<i64> {
+    text.parse::<i64>().ok().filter(|v| (1..=16384).contains(v))
+}
+
 pub async fn upload_media(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<Media>), ApiError> {
     let mut saved: Option<Media> = None;
     let mut duration: Option<f64> = None; // необязательное поле: длительность в секундах
+    let mut width: Option<i64> = None;  // разрешение кадра, снимает браузер
+    let mut height: Option<i64> = None;
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     {
-        // Длительность приходит текстом от браузера (видео уже «посчитано» клиентом).
-        if field.name() == Some("duration") && field.file_name().is_none() {
+        // Служебные поля приходят текстом от браузера (видео уже «посчитано» клиентом).
+        if field.file_name().is_none() {
             let mut buf: Vec<u8> = Vec::new();
             while let Some(chunk) = futures_util::StreamExt::next(&mut field).await {
                 if let Ok(c) = chunk {
@@ -88,12 +107,18 @@ pub async fn upload_media(
                     }
                 }
             }
-            if let Ok(text) = String::from_utf8(buf) {
-                if let Ok(v) = text.trim().parse::<f64>() {
-                    if v.is_finite() && v > 0.0 && v < 24.0 * 3600.0 {
-                        duration = Some(v);
+            let text = String::from_utf8_lossy(&buf).trim().to_string();
+            match field.name() {
+                Some("duration") => {
+                    if let Ok(v) = text.parse::<f64>() {
+                        if v.is_finite() && v > 0.0 && v < 24.0 * 3600.0 {
+                            duration = Some(v);
+                        }
                     }
                 }
+                Some("width") => width = parse_dim(&text),
+                Some("height") => height = parse_dim(&text),
+                _ => {}
             }
             continue;
         }
@@ -162,14 +187,16 @@ pub async fn upload_media(
 
         let uploaded_at = chrono::Utc::now().to_rfc3339();
         let row = sqlx::query_as::<_, MediaRow>(
-            "INSERT INTO media (filename, stored_name, size, duration, uploaded_at)
-             VALUES (?, ?, ?, ?, ?)
-             RETURNING id, filename, stored_name, size, duration, uploaded_at",
+            "INSERT INTO media (filename, stored_name, size, duration, width, height, uploaded_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             RETURNING id, filename, stored_name, size, duration, width, height, uploaded_at, 0 AS playlist_count",
         )
         .bind(&original)
         .bind(&stored)
         .bind(size)
         .bind(duration)
+        .bind(width)
+        .bind(height)
         .bind(&uploaded_at)
         .fetch_one(&state.pool)
         .await
@@ -201,7 +228,7 @@ pub async fn delete_media(
         ));
     }
     let row: Option<MediaRow> =
-        sqlx::query_as("SELECT id, filename, stored_name, size, duration, uploaded_at FROM media WHERE id = ?")
+        sqlx::query_as::<_, MediaRow>(&format!("{MEDIA_SELECT} WHERE m.id = ?"))
             .bind(id)
             .fetch_optional(&state.pool)
             .await
@@ -255,6 +282,115 @@ pub async fn put_media_thumb(
     std::fs::write(&part, &body).map_err(internal)?;
     std::fs::rename(&part, &path).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// PUT /api/media/:id — переименование и/или сохранение разрешения кадра.
+/// Клиент шлёт только изменённые поля; неизвестные (`null`) не трогаем.
+#[derive(Deserialize)]
+pub struct UpdateMedia {
+    filename: Option<String>,
+    width: Option<i64>,
+    height: Option<i64>,
+}
+
+pub async fn update_media(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateMedia>,
+) -> Result<Json<Media>, ApiError> {
+    if body.filename.is_none() && body.width.is_none() && body.height.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "нечего обновлять".into()));
+    }
+    for (name, v) in [("width", body.width), ("height", body.height)] {
+        if let Some(v) = v {
+            if parse_dim(&v.to_string()).is_none() {
+                return Err((StatusCode::BAD_REQUEST, format!("некорректное {name}: {v}")));
+            }
+        }
+    }
+    let mut filename: Option<String> = None;
+    if let Some(f) = body.filename {
+        // Ординарное имя: отсекаем разделители путей и управляющие символы.
+        let clean: String = f
+            .chars()
+            .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+            .collect();
+        let clean = clean.trim().to_string();
+        if clean.is_empty() || clean.chars().count() > 255 {
+            return Err((StatusCode::BAD_REQUEST, "некорректное имя файла".into()));
+        }
+        filename = Some(clean);
+    }
+
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM media WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "медиа не найдена".into()));
+    }
+
+    if let Some(f) = &filename {
+        sqlx::query("UPDATE media SET filename = ? WHERE id = ?")
+            .bind(f)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    }
+    if let Some(w) = body.width {
+        sqlx::query("UPDATE media SET width = ? WHERE id = ?")
+            .bind(w)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    }
+    if let Some(h) = body.height {
+        sqlx::query("UPDATE media SET height = ? WHERE id = ?")
+            .bind(h)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    }
+
+    let row = sqlx::query_as::<_, MediaRow>(&format!("{MEDIA_SELECT} WHERE m.id = ?"))
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal)?;
+    Ok(Json(row.into()))
+}
+
+/// GET /api/media/:id/download — скачать оригинал файлом (attachment).
+pub async fn download_media(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT stored_name, filename FROM media WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((stored, filename)) = row else {
+        return (StatusCode::NOT_FOUND, "медиа не найдена").into_response();
+    };
+    let mut res = media::serve_file(&media::media_path(&state.data_dir, &stored), &headers).await;
+    // Имя файла может быть на кириллице — кодируем UTF-8 (RFC 5987).
+    let enc: String = filename
+        .bytes()
+        .map(|b| format!("%{b:02X}"))
+        .collect();
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        format!("attachment; filename*=UTF-8''{enc}").parse().unwrap(),
+    );
+    res
 }
 
 /// GET /media/:id/thumb — миниатюра ролика (404, если ещё не снята).

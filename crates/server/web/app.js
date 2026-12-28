@@ -262,6 +262,9 @@ async function renameDevice(td, d) {
 
 let mediaSort = { key: "id", dir: 1 }; // dir: 1 — по возрастанию
 let mediaSel = new Set();              // выбранные id для массового удаления
+let mediaQuery = "";                   // фильтр по имени файла (поиск)
+// Вид библиотеки: таблица или плитка; запоминается между визитами.
+let mediaView = localStorage.getItem("mediaView") === "grid" ? "grid" : "table";
 
 async function refreshMedia() {
   try {
@@ -276,7 +279,10 @@ async function refreshMedia() {
 
 function sortedMedia() {
   const { key, dir } = mediaSort;
-  const arr = [...media];
+  let arr = media;
+  // Поиск по имени файла (регистронезависимый).
+  if (mediaQuery) arr = arr.filter((m) => (m.filename || "").toLowerCase().includes(mediaQuery));
+  arr = [...arr];
   arr.sort((a, b) => {
     let va = a[key];
     let vb = b[key];
@@ -291,31 +297,51 @@ function sortedMedia() {
 }
 
 let lastMediaSig = null; // подпись данных: перерисовываем таблицу только при изменениях
+const thumbBust = {};    // id -> метка времени: сброс кэша браузера после замены миниатюры
 
 function renderMedia(force = false) {
-  // Таблица перерисывается раз в 3 сек автообновлением; если данные не
-  // изменились — DOM не трогаем, чтобы клики (в т.ч. «Удалить») не
-  // промахивались между mousedown и mouseup из-за подмены элементов.
-  const sig = JSON.stringify(sortedMedia().map((m) => [m.id, m.filename, m.size, m.duration, m.uploaded_at]));
+  // Перерисовываем раз в 3 сек автообновлением; если данные не изменились —
+  // DOM не трогаем, чтобы клики (в т.ч. «Удалить») не промахивались между
+  // mousedown и mouseup из-за подмены элементов.
+  const sig = mediaView + "|" + JSON.stringify(
+    sortedMedia().map((m) => [m.id, m.filename, m.size, m.duration, m.width, m.height, m.playlist_count, m.uploaded_at]));
   if (!force && sig === lastMediaSig) {
     updateSelUi();
     return;
   }
   lastMediaSig = sig;
 
-  // Индикаторы сортировки в заголовках.
+  // Индикаторы сортировки в заголовках (важны только для таблицы).
   document.querySelectorAll("#tab-media th.sortable").forEach((th) => {
     const on = th.dataset.key === mediaSort.key;
     th.classList.toggle("sorted", on);
     th.dataset.dir = on ? (mediaSort.dir > 0 ? "asc" : "desc") : "";
   });
 
+  const isGrid = mediaView === "grid";
+  $("#media-table-wrap").hidden = isGrid;
+  $("#media-grid").hidden = !isGrid;
+  $("#media-view").textContent = isGrid ? "☰ Таблица" : "▦ Плитки";
+
+  if (isGrid) renderMediaGrid();
+  else renderMediaTable();
+
+  renderMediaStats();
+  updateSelUi();
+  maybeProbeDims(); // разрешение кадра для старых роликов снимется лениво
+}
+
+function renderMediaTable() {
   const body = $("#media-body");
   body.innerHTML = "";
-  if (!media.length) {
-    body.innerHTML = '<tr><td colspan="8" class="hint">Библиотека пуста — загрузите mp4-ролик.</td></tr>';
+  const arr = sortedMedia();
+  if (!arr.length) {
+    body.innerHTML = mediaQuery
+      ? '<tr><td colspan="8" class="hint">Ничего не найдено.</td></tr>'
+      : '<tr><td colspan="8" class="hint">Библиотека пуста — загрузите mp4-ролик или перетащите файлы в окно.</td></tr>';
+    return;
   }
-  for (const m of sortedMedia()) {
+  for (const m of arr) {
     const tr = document.createElement("tr");
 
     const chk = document.createElement("td");
@@ -340,48 +366,187 @@ function renderMedia(force = false) {
     idCell.textContent = m.id;
     const thumbCell = document.createElement("td");
     thumbCell.className = "thumb-col";
-    const img = document.createElement("img");
-    img.className = "thumb";
-    img.loading = "lazy";
-    img.alt = "";
-    img.dataset.thumbId = m.id;
-    img.src = `/media/${m.id}/thumb`;
-    // Нет миниатюры на сервере — снимем кадр из видео и сохраним (лениво).
-    img.addEventListener("error", () => ensureThumb(m.id), { once: true });
-    thumbCell.appendChild(img);
+    thumbCell.appendChild(makeThumbImg(m));
+
+    // Имя: клик — переименовать; под ним разрешение и число плейлистов.
     const name = document.createElement("td");
+    name.className = "name-text";
     name.textContent = m.filename;
-    name.title = m.filename;
+    name.title = "Кликните, чтобы переименовать";
+    name.addEventListener("click", () => renameMedia(name, m));
+    const sub = mediaSub(m);
+    if (sub) {
+      const subEl = document.createElement("div");
+      subEl.className = "name-sub";
+      subEl.textContent = sub;
+      name.appendChild(subEl);
+    }
 
     const acts = document.createElement("td");
     acts.className = "remote";
-    const play = document.createElement("button");
-    play.className = "icon";
-    play.textContent = "▶";
-    play.title = "Просмотр";
-    play.addEventListener("click", () => openVideo(m));
-    const del = document.createElement("button");
-    del.className = "icon danger";
-    del.textContent = "Удалить";
-    del.addEventListener("click", async () => {
-      if (!(await askConfirm(`Удалить «${m.filename}»?`))) return;
-      try {
-        await api(`/api/media/${m.id}`, { method: "DELETE" });
-        mediaSel.delete(m.id);
-        toast("Медиа удалено");
-        refreshMedia();
-      } catch (e) {
-        toast(e.message, true);
-      }
-    });
-    acts.append(play, del);
+    acts.append(makeVideoBtn(m), makeDownloadBtn(m), makeDeleteBtn(m));
 
     tr.append(chk, idCell, thumbCell, name, size, dur, up, acts);
     body.appendChild(tr);
   }
+}
 
-  renderMediaStats();
-  updateSelUi();
+function renderMediaGrid() {
+  const grid = $("#media-grid");
+  grid.innerHTML = "";
+  const arr = sortedMedia();
+  if (!arr.length) {
+    grid.innerHTML = mediaQuery
+      ? '<p class="hint">Ничего не найдено.</p>'
+      : '<p class="hint">Библиотека пуста — загрузите mp4-ролик или перетащите файлы в окно.</p>';
+    return;
+  }
+  for (const m of arr) {
+    const card = document.createElement("div");
+    card.className = "media-card" + (mediaSel.has(m.id) ? " selected" : "");
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "card-chk";
+    cb.checked = mediaSel.has(m.id);
+    cb.title = "Выбрать";
+    cb.addEventListener("change", () => {
+      if (cb.checked) mediaSel.add(m.id); else mediaSel.delete(m.id);
+      card.classList.toggle("selected", cb.checked);
+      updateSelUi();
+    });
+    card.appendChild(cb);
+
+    const img = makeThumbImg(m);
+    img.className = "card-thumb";
+    img.title = "Открыть видео";
+    img.addEventListener("click", () => openVideo(m));
+    card.appendChild(img);
+
+    const info = document.createElement("div");
+    info.className = "card-info";
+    const name = document.createElement("div");
+    name.className = "card-name name-text";
+    name.textContent = m.filename;
+    name.title = "Кликните, чтобы переименовать";
+    name.addEventListener("click", () => renameMedia(name, m));
+    info.appendChild(name);
+    const meta = document.createElement("div");
+    meta.className = "card-meta";
+    meta.textContent = [fmtSize(m.size), fmtDur(m.duration), resolutionOf(m)].filter((s) => s && s !== "—").join(" · ");
+    info.appendChild(meta);
+    const sub = mediaSub(m);
+    if (sub) {
+      const subEl = document.createElement("div");
+      subEl.className = "card-meta";
+      subEl.textContent = sub;
+      info.appendChild(subEl);
+    }
+    const acts = document.createElement("div");
+    acts.className = "card-acts";
+    acts.append(makeVideoBtn(m), makeDownloadBtn(m), makeDeleteBtn(m));
+    info.appendChild(acts);
+    card.appendChild(info);
+
+    grid.appendChild(card);
+  }
+}
+
+// Подстрочник под именем: разрешение + использование в плейлистах.
+function mediaSub(m) {
+  const parts = [];
+  const res = resolutionOf(m);
+  if (res) parts.push(res);
+  if (m.playlist_count > 0) parts.push(`в плейлистах: ${m.playlist_count}`);
+  return parts.join(" · ");
+}
+
+function resolutionOf(m) {
+  return m.width && m.height ? `${m.width}×${m.height}` : "";
+}
+
+// Миниатюра с ленивой генерацией (общая для таблицы и плиток).
+function makeThumbImg(m) {
+  const img = document.createElement("img");
+  img.loading = "lazy";
+  img.alt = "";
+  img.dataset.thumbId = m.id;
+  img.src = `/media/${m.id}/thumb` + (thumbBust[m.id] ? `?v=${thumbBust[m.id]}` : "");
+  // Нет миниатюры на сервере — снимем кадр из видео и сохраним (лениво).
+  img.addEventListener("error", () => ensureThumb(m.id), { once: true });
+  return img;
+}
+
+function makeVideoBtn(m) {
+  const play = document.createElement("button");
+  play.className = "icon";
+  play.textContent = "▶";
+  play.title = "Просмотр";
+  play.addEventListener("click", () => openVideo(m));
+  return play;
+}
+
+function makeDownloadBtn(m) {
+  const dl = document.createElement("a");
+  dl.className = "icon";
+  dl.textContent = "⬇";
+  dl.title = "Скачать оригинал";
+  dl.href = `/api/media/${m.id}/download`;
+  dl.download = m.filename;
+  return dl;
+}
+
+function makeDeleteBtn(m) {
+  const del = document.createElement("button");
+  del.className = "icon danger";
+  del.textContent = "Удалить";
+  del.addEventListener("click", async () => {
+    if (!(await askConfirm(`Удалить «${m.filename}»?`))) return;
+    try {
+      await api(`/api/media/${m.id}`, { method: "DELETE" });
+      mediaSel.delete(m.id);
+      toast("Медиа удалено");
+      refreshMedia();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+  return del;
+}
+
+// Переименование файла: contentEditable прямо в ячейке/карточке.
+async function renameMedia(el, m) {
+  el.contentEditable = "true";
+  el.focus();
+  document.getSelection().selectAllChildren(el);
+  const finish = async (save) => {
+    el.contentEditable = "false";
+    const val = el.textContent.trim();
+    if (save && val && val !== m.filename) {
+      try {
+        await api(`/api/media/${m.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: val }),
+        });
+        m.filename = val;
+        toast("Файл переименован");
+      } catch (e) {
+        toast("Не удалось переименовать: " + e.message, true);
+      }
+    }
+    renderMedia(true);
+  };
+  el.onblur = () => finish(true);
+  el.onkeydown = (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); el.blur(); }
+    if (ev.key === "Escape") {
+      el.textContent = m.filename;
+      el.onblur = null; el.onkeydown = null; el.blur();
+      el.contentEditable = "false";
+      renderMedia(true);
+    }
+  };
 }
 
 function renderMediaStats() {
@@ -465,8 +630,11 @@ $("#confirm-modal").addEventListener("click", (ev) => {
 
 // ---------- просмотр видео ----------
 
+let videoShotTarget = null; // медиа, открытое в просмотрщике (для «Миниатюра из кадра»)
+
 function openVideo(m) {
   const v = $("#video-player");
+  videoShotTarget = m;
   $("#video-modal").hidden = false;
   v.src = `/media/${m.id}/file`;
   v.play().catch(() => {});
@@ -478,14 +646,46 @@ function closeVideo() {
   v.removeAttribute("src");
   v.load();
   $("#video-modal").hidden = true;
+  videoShotTarget = null;
 }
 
 $("#video-close").addEventListener("click", closeVideo);
 $("#video-modal").addEventListener("click", (ev) => {
   if (ev.target === $("#video-modal")) closeVideo();
 });
+
+// Сохранить текущий кадр просмотра как миниатюру ролика (своя миниатюра).
+$("#video-shot").addEventListener("click", async () => {
+  const m = videoShotTarget;
+  const v = $("#video-player");
+  if (!m || !v.videoWidth) { toast("Видео ещё не готово — подождите", true); return; }
+  try {
+    // Миниатюры в библиотеке небольшие — уменьшаем до 640px по ширине,
+    // чтобы не гонять по сети полноразмерный кадр.
+    const c = document.createElement("canvas");
+    const scale = Math.min(1, 640 / v.videoWidth);
+    c.width = Math.max(1, Math.round(v.videoWidth * scale));
+    c.height = Math.max(1, Math.round(v.videoHeight * scale));
+    c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+    const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.85));
+    if (!blob) { toast("Не удалось снять кадр", true); return; }
+    const r = await fetch(`/api/media/${m.id}/thumb`, {
+      method: "POST",
+      headers: { "Content-Type": "image/jpeg" },
+      body: blob,
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    thumbBust[m.id] = Date.now(); // сброс кэша браузера для новой миниатюры
+    toast("Миниатюра обновлена");
+    closeVideo();
+    renderMedia(true);
+  } catch (e) {
+    toast("Не удалось сохранить миниатюру: " + e.message, true);
+  }
+});
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Escape") return;
+  if (!$("#dup-modal").hidden) { closeDup("cancel"); return; }
   if (!$("#confirm-modal").hidden) { closeConfirm(false); return; }
   if (!$("#video-modal").hidden) closeVideo();
 });
@@ -527,11 +727,12 @@ function startThumb(id) {
     video.load();
     thumbActive.delete(id);
     if (!ok) {
-      // Не вышло — показываем заглушку вместо картинки.
-      const img = document.querySelector(`img.thumb[data-thumb-id="${id}"]`);
+      // Не вышло — показываем заглушку вместо картинки (таблица или плитка).
+      const img = document.querySelector(`img[data-thumb-id="${id}"]`);
       if (img) {
         const ph = document.createElement("div");
-        ph.className = "thumb placeholder";
+        ph.className = img.classList.contains("card-thumb")
+          ? "card-thumb placeholder" : "thumb placeholder";
         ph.textContent = "🎬";
         img.replaceWith(ph);
       }
@@ -561,8 +762,9 @@ function startThumb(id) {
         body: blob,
       });
       if (!r.ok) return finish(false);
-      const img = document.querySelector(`img.thumb[data-thumb-id="${id}"]`);
-      if (img) img.src = `/media/${id}/thumb?v=${Date.now()}`;
+      thumbBust[id] = Date.now();
+      const img = document.querySelector(`img[data-thumb-id="${id}"]`);
+      if (img) img.src = `/media/${id}/thumb?v=${thumbBust[id]}`;
       finish(true);
     } catch {
       finish(false);
@@ -581,6 +783,53 @@ function dataUrlToBlob(dataUrl) {
   const arr = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
   return new Blob([arr], { type: mime });
+}
+
+// ---------- разрешение старых роликов ----------
+// У роликов, загруженных до появления этого поля, нет width/height: снимаем
+// их лениво из метаданных видео и сохраняем через PUT (один раз на ролик).
+const dimProbed = new Set();
+
+function maybeProbeDims() {
+  for (const m of media) {
+    if ((m.width && m.height) || dimProbed.has(m.id)) continue;
+    dimProbed.add(m.id);
+    probeDim(m);
+  }
+}
+
+function probeDim(m) {
+  const video = document.createElement("video");
+  video.preload = "metadata";
+  video.muted = true;
+  let settled = false;
+  const finish = (save) => {
+    if (settled) return;
+    settled = true;
+    video.removeAttribute("src");
+    video.load();
+    if (save) refreshMedia();
+  };
+  video.onloadedmetadata = async () => {
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    if (!w || !h) return finish(false);
+    try {
+      await api(`/api/media/${m.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ width: w, height: h }),
+      });
+      m.width = w;
+      m.height = h;
+      finish(true);
+    } catch {
+      finish(false);
+    }
+  };
+  video.onerror = () => finish(false);
+  setTimeout(() => finish(false), 15000); // страховка от зависшей загрузки
+  video.src = `/media/${m.id}/file`;
 }
 
 // ---------- очередь загрузки ----------
@@ -633,6 +882,15 @@ function renderQueue() {
       prog.value = it.pct || 0;
       it.progEl = prog;
       right.appendChild(prog);
+      // Отмена активной загрузки: xhr.abort() -> статус вернётся в «pending».
+      const cancel = document.createElement("button");
+      cancel.className = "icon danger";
+      cancel.textContent = "×";
+      cancel.title = "Отменить загрузку";
+      cancel.addEventListener("click", () => {
+        if (it.xhr) it.xhr.abort();
+      });
+      right.appendChild(cancel);
     } else if (it.status === "done") {
       const ok = document.createElement("span");
       ok.className = "up-ok";
@@ -689,6 +947,8 @@ function probeFile(it) {
     };
     video.onloadedmetadata = () => {
       it.duration = isFinite(video.duration) ? video.duration : null;
+      it.width = video.videoWidth || null;
+      it.height = video.videoHeight || null;
       // Кадр через ~1 секунду (или в середине) — на canvas.
       video.onseeked = () => {
         try {
@@ -721,21 +981,119 @@ function probeFile(it) {
 // чтобы не выделяться стилем из остальных элементов панели.
 $("#media-pick").addEventListener("click", () => $("#media-file").click());
 
-$("#media-file").addEventListener("change", async () => {
+$("#media-file").addEventListener("change", () => {
   const input = $("#media-file");
   const files = Array.from(input.files || []);
   input.value = "";
-  for (const file of files) {
+  addFiles(files);
+});
+
+// Общий приёмщик: выбор через input и перетаскивание в окно. Фильтрует mp4,
+// спрашивает про дубликаты (имя+размер уже в библиотеке или в очереди).
+async function addFiles(fileList) {
+  const fresh = [];
+  for (const file of Array.from(fileList || [])) {
     const ext = (file.name.split(".").pop() || "").toLowerCase();
     if (ext !== "mp4") {
       toast(`«${file.name}» пропущен: принимается только mp4`, true);
       continue;
     }
-    const it = { file, url: URL.createObjectURL(file), duration: null, thumb: null, status: "pending", pct: 0 };
+    fresh.push(file);
+  }
+  if (!fresh.length) return;
+
+  const inQueue = new Set(uploadItems.map((it) => `${it.file.name}|${it.file.size}`));
+  const dups = fresh.filter((f) =>
+    media.some((m) => m.filename === f.name && m.size === f.size) ||
+    inQueue.has(`${f.name}|${f.size}`));
+  const unique = fresh.filter((f) => !dups.includes(f));
+
+  if (dups.length) {
+    const desc = dups.length === 1 ? `«${dups[0].name}»` : `файлов: ${dups.length}`;
+    const action = await askDup(desc);
+    if (action === "cancel") return;
+    enqueueFiles(action === "anyway" ? fresh : unique);
+  } else {
+    enqueueFiles(fresh);
+  }
+}
+
+function enqueueFiles(files) {
+  for (const file of files) {
+    const it = {
+      file, url: URL.createObjectURL(file),
+      duration: null, thumb: null, width: null, height: null,
+      status: "pending", pct: 0,
+    };
     uploadItems.push(it);
     probeFile(it).then(renderQueue); // подставит миниатюру/длительность позже
   }
   renderQueue();
+}
+
+// Модальное окно про дубликаты (как askConfirm, без нативного confirm()).
+let dupResolve = null;
+
+function askDup(desc) {
+  $("#dup-text").textContent =
+    `Такой файл уже есть в библиотеке (${desc}). Загрузить заново?`;
+  $("#dup-modal").hidden = false;
+  $("#dup-skip").focus();
+  return new Promise((resolve) => { dupResolve = resolve; });
+}
+
+function closeDup(action) {
+  $("#dup-modal").hidden = true;
+  const resolve = dupResolve;
+  dupResolve = null;
+  if (resolve) resolve(action);
+}
+
+$("#dup-skip").addEventListener("click", () => closeDup("skip"));
+$("#dup-anyway").addEventListener("click", () => closeDup("anyway"));
+$("#dup-cancel").addEventListener("click", () => closeDup("cancel"));
+$("#dup-modal").addEventListener("click", (ev) => {
+  if (ev.target === $("#dup-modal")) closeDup("cancel");
+});
+
+// Перетаскивание mp4 прямо на вкладку «Библиотека».
+const mediaTabEl = $("#tab-media");
+let dragDepth = 0;
+const hasFiles = (ev) =>
+  ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files");
+
+mediaTabEl.addEventListener("dragenter", (ev) => {
+  if (!hasFiles(ev)) return;
+  ev.preventDefault();
+  dragDepth++;
+  mediaTabEl.classList.add("dropping");
+});
+mediaTabEl.addEventListener("dragover", (ev) => {
+  if (hasFiles(ev)) ev.preventDefault();
+});
+mediaTabEl.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) mediaTabEl.classList.remove("dropping");
+});
+mediaTabEl.addEventListener("drop", (ev) => {
+  if (!hasFiles(ev)) return;
+  ev.preventDefault();
+  dragDepth = 0;
+  mediaTabEl.classList.remove("dropping");
+  addFiles(ev.dataTransfer.files);
+});
+
+// Поиск по имени файла.
+$("#media-search").addEventListener("input", () => {
+  mediaQuery = $("#media-search").value.trim().toLowerCase();
+  renderMedia(true);
+});
+
+// Переключатель «таблица ↔ плитки», состояние хранится в localStorage.
+$("#media-view").addEventListener("click", () => {
+  mediaView = mediaView === "grid" ? "table" : "grid";
+  localStorage.setItem("mediaView", mediaView);
+  renderMedia(true);
 });
 
 $("#media-clear").addEventListener("click", () => {
@@ -780,6 +1138,8 @@ function uploadOne(it) {
     it.xhr = xhr;
     const fd = new FormData();
     if (it.duration != null) fd.append("duration", String(it.duration));
+    if (it.width) fd.append("width", String(it.width));
+    if (it.height) fd.append("height", String(it.height));
     fd.append("file", it.file, it.file.name);
     xhr.open("POST", "/api/media");
     xhr.upload.onprogress = (e) => {

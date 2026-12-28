@@ -44,6 +44,13 @@ pub struct Media {
     pub size: i64,
     /// Длительность в секундах, если известна.
     pub duration: Option<f64>,
+    /// Ширина кадра в пикселях, если известна.
+    pub width: Option<i64>,
+    /// Высота кадра в пикселях, если известна.
+    pub height: Option<i64>,
+    /// Сколько плейлистов используют ролик (заполняется сервером для дашборда).
+    #[serde(default)]
+    pub playlist_count: i64,
     /// Время загрузки (ISO-8601).
     pub uploaded_at: String,
 }

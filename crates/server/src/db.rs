@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS media (
     stored_name TEXT NOT NULL UNIQUE,
     size        INTEGER NOT NULL,
     duration    REAL,
+    width       INTEGER,
+    height      INTEGER,
     uploaded_at TEXT NOT NULL
 );
 
@@ -72,6 +74,20 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
             .await?;
     if has_col.0 == 0 {
         sqlx::query("ALTER TABLE devices ADD COLUMN screenshot_at TEXT")
+            .execute(&pool)
+            .await?;
+    }
+    // Миграция: разрешение кадра (v0.4.0) — браузер снимает его при загрузке
+    // или лениво для старых роликов.
+    let has_col: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM pragma_table_info('media') WHERE name = 'width'")
+            .fetch_one(&pool)
+            .await?;
+    if has_col.0 == 0 {
+        sqlx::query("ALTER TABLE media ADD COLUMN width INTEGER")
+            .execute(&pool)
+            .await?;
+        sqlx::query("ALTER TABLE media ADD COLUMN height INTEGER")
             .execute(&pool)
             .await?;
     }

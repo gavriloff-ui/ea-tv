@@ -80,7 +80,7 @@ tr:last-child td { border-bottom: none; }
 
 .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 
-input[type="text"], select {
+input[type="text"], input[type="search"], select {
   background: var(--panel2);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -248,10 +248,11 @@ th.sortable[data-dir="desc"]::after { content: " ↓"; }
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
 .confirm-text { font-size: 15px; line-height: 1.45; margin-bottom: 18px; overflow-wrap: anywhere; }
-.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
 .confirm-actions button { min-width: 96px; }
 #confirm-yes { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
 #confirm-yes:hover { filter: brightness(1.1); border-color: var(--red); }
+#dup-modal .confirm-box { width: min(92vw, 560px); }
 .modal-box video { display: block; max-width: 100%; max-height: 85vh; border-radius: 8px; background: #000; }
 .modal-box button {
   position: absolute;
@@ -264,3 +265,90 @@ th.sortable[data-dir="desc"]::after { content: " ↓"; }
   font-size: 18px;
   line-height: 1;
 }
+/* Кнопка «миниатюра из кадра» — рядом с крестиком закрытия, но wider. */
+#video-shot {
+  width: auto;
+  right: 32px;
+  border-radius: 16px;
+  padding: 0 14px;
+  font-size: 13px;
+  line-height: 30px;
+  white-space: nowrap;
+}
+
+/* Библиотека v0.4: поиск, плитка, drag & drop, переименование */
+.toolbar-spacer { flex: 1; }
+.drop-hint { margin: 0 0 12px; }
+#tab-media.dropping { outline: 2px dashed var(--accent); outline-offset: 10px; border-radius: 8px; }
+#tab-media.dropping::after {
+  content: "Отпустите файлы — добавим в библиотеку";
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 22, 26, 0.72);
+  color: var(--text);
+  font-size: 20px;
+  z-index: 90;
+  pointer-events: none;
+}
+.name-text { cursor: text; }
+.name-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+.media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 14px;
+}
+.media-card {
+  position: relative;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.media-card.selected { border-color: var(--accent); }
+.card-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  background: var(--panel2);
+  cursor: pointer;
+  display: block;
+}
+.card-thumb.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 32px;
+  color: var(--muted);
+}
+.card-chk {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  z-index: 2;
+}
+.card-info { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.card-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
+.card-meta { font-size: 12px; color: var(--muted); }
+.card-acts { display: flex; gap: 4px; margin-top: 6px; }
+a.icon {
+  display: inline-block;
+  text-decoration: none;
+  color: var(--text);
+  background: var(--panel2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 14px;
+  cursor: pointer;
+}
+a.icon:hover { border-color: var(--muted); }

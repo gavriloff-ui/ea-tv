@@ -80,8 +80,12 @@ async fn main() {
         .route("/api/version", get(version))
         // Медиа
         .route("/api/media", get(api::list_media).post(api::upload_media))
-        .route("/api/media/{id}", delete(api::delete_media))
+        .route(
+            "/api/media/{id}",
+            delete(api::delete_media).put(api::update_media),
+        )
         .route("/api/media/{id}/thumb", axum::routing::post(api::put_media_thumb))
+        .route("/api/media/{id}/download", get(api::download_media))
         .route("/media/{id}/file", get(api::get_media_file))
         .route("/media/{id}/thumb", get(api::get_media_thumb))
         // Плейлисты
