@@ -36,13 +36,14 @@
   <!-- Библиотека -->
   <section id="tab-media" class="tab-page">
     <div class="toolbar">
-      <input type="file" id="media-file" accept=".mp4,video/mp4">
-      <button id="media-upload" class="primary">Загрузить</button>
-      <progress id="media-progress" max="100" value="0" hidden></progress>
+      <input type="file" id="media-file" accept=".mp4,video/mp4" multiple>
+      <button id="media-upload" class="primary" disabled>Загрузить</button>
+      <button id="media-clear" hidden>Очистить</button>
     </div>
+    <ul id="upload-queue" class="upload-queue" hidden></ul>
     <table>
       <thead>
-        <tr><th>#</th><th>Файл</th><th>Размер</th><th>Загружен</th><th></th></tr>
+        <tr><th>#</th><th>Файл</th><th>Размер</th><th>Длительность</th><th>Загружен</th><th></th></tr>
       </thead>
       <tbody id="media-body"></tbody>
     </table>

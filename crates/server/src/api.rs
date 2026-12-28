@@ -72,11 +72,31 @@ pub async fn upload_media(
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<Media>), ApiError> {
     let mut saved: Option<Media> = None;
+    let mut duration: Option<f64> = None; // необязательное поле: длительность в секундах
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
     {
+        // Длительность приходит текстом от браузера (видео уже «посчитано» клиентом).
+        if field.name() == Some("duration") && field.file_name().is_none() {
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(chunk) = futures_util::StreamExt::next(&mut field).await {
+                if let Ok(c) = chunk {
+                    if buf.len() < 64 {
+                        buf.extend_from_slice(&c);
+                    }
+                }
+            }
+            if let Ok(text) = String::from_utf8(buf) {
+                if let Ok(v) = text.trim().parse::<f64>() {
+                    if v.is_finite() && v > 0.0 && v < 24.0 * 3600.0 {
+                        duration = Some(v);
+                    }
+                }
+            }
+            continue;
+        }
         if field.name() != Some("file") || field.file_name().is_none() {
             continue;
         }
@@ -143,12 +163,13 @@ pub async fn upload_media(
         let uploaded_at = chrono::Utc::now().to_rfc3339();
         let row = sqlx::query_as::<_, MediaRow>(
             "INSERT INTO media (filename, stored_name, size, duration, uploaded_at)
-             VALUES (?, ?, ?, NULL, ?)
+             VALUES (?, ?, ?, ?, ?)
              RETURNING id, filename, stored_name, size, duration, uploaded_at",
         )
         .bind(&original)
         .bind(&stored)
         .bind(size)
+        .bind(duration)
         .bind(&uploaded_at)
         .fetch_one(&state.pool)
         .await

@@ -30,6 +30,16 @@ function fmtTime(iso) {
   return d.toLocaleString("ru-RU");
 }
 
+function fmtDur(sec) {
+  if (sec == null || !isFinite(sec) || sec <= 0) return "—";
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return h ? `${h}:${mm}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+}
+
 async function api(url, opts = {}) {
   const res = await fetch(url, opts);
   if (res.status === 204) return null;
@@ -257,7 +267,7 @@ async function refreshMedia() {
     const body = $("#media-body");
     body.innerHTML = "";
     if (!media.length) {
-      body.innerHTML = '<tr><td colspan="5" class="hint">Библиотека пуста — загрузите mp4-ролик.</td></tr>';
+      body.innerHTML = '<tr><td colspan="6" class="hint">Библиотека пуста — загрузите mp4-ролик.</td></tr>';
       return;
     }
     for (const m of media) {
@@ -266,6 +276,7 @@ async function refreshMedia() {
         <td>${m.id}</td>
         <td></td>
         <td>${fmtSize(m.size)}</td>
+        <td>${fmtDur(m.duration)}</td>
         <td>${fmtTime(m.uploaded_at)}</td>
         <td></td>`;
       tr.children[1].textContent = m.filename;
@@ -283,7 +294,7 @@ async function refreshMedia() {
           toast(e.message, true);
         }
       });
-      tr.children[4].appendChild(del);
+      tr.children[5].appendChild(del);
       body.appendChild(tr);
     }
   } catch {
@@ -291,44 +302,234 @@ async function refreshMedia() {
   }
 }
 
-$("#media-upload").addEventListener("click", () => {
-  const input = $("#media-file");
-  const file = input.files[0];
-  if (!file) { toast("Выберите mp4-файл", true); return; }
+// ---------- очередь загрузки ----------
+// Каждый выбранный файл показывается карточкой: миниатюра, имя, размер,
+// длительность (берётся из метаданных видео в браузере), прогресс загрузки.
 
-  const btn = $("#media-upload");
-  const prog = $("#media-progress");
-  btn.disabled = true;
-  prog.hidden = false;
-  prog.value = 0;
+let uploadItems = []; // {file, url, duration, thumb, status, xhr, el}
 
-  const xhr = new XMLHttpRequest();
-  const fd = new FormData();
-  fd.append("file", file);
-  xhr.open("POST", "/api/media");
-  xhr.upload.onprogress = (e) => {
-    if (e.lengthComputable) prog.value = Math.round((e.loaded / e.total) * 100);
-  };
-  xhr.onload = () => {
-    btn.disabled = false;
-    prog.hidden = true;
-    input.value = "";
-    if (xhr.status >= 200 && xhr.status < 300) {
-      toast("Ролик загружен");
-      refreshMedia();
+function renderQueue() {
+  const ul = $("#upload-queue");
+  ul.innerHTML = "";
+  ul.hidden = uploadItems.length === 0;
+  $("#media-upload").disabled = uploadItems.length === 0 || uploadItems.some((it) => it.status === "uploading");
+  $("#media-clear").hidden = uploadItems.length === 0 || uploadItems.some((it) => it.status === "uploading");
+
+  for (const it of uploadItems) {
+    const li = document.createElement("li");
+    li.className = "up-item " + it.status;
+
+    // Миниатюра (или плейсхолдер, пока не извлечена).
+    const thumb = document.createElement(it.thumb ? "img" : "div");
+    if (it.thumb) {
+      thumb.className = "up-thumb";
+      thumb.src = it.thumb;
+      thumb.alt = "";
     } else {
-      let msg = "HTTP " + xhr.status;
-      try { msg = JSON.parse(xhr.responseText).error || msg; } catch { /* */ }
-      toast(msg, true);
+      thumb.className = "up-thumb placeholder";
+      thumb.textContent = "🎬";
     }
-  };
-  xhr.onerror = () => {
-    btn.disabled = false;
-    prog.hidden = true;
-    toast("Ошибка загрузки", true);
-  };
-  xhr.send(fd);
+    li.appendChild(thumb);
+
+    const info = document.createElement("div");
+    info.className = "up-info";
+    const name = document.createElement("div");
+    name.className = "up-name";
+    name.textContent = it.file.name;
+    name.title = it.file.name;
+    const meta = document.createElement("div");
+    meta.className = "up-meta";
+    const dur = it.duration == null ? "" : fmtDur(it.duration);
+    meta.textContent = [fmtSize(it.file.size), dur].filter(Boolean).join(" · ");
+    info.append(name, meta);
+    li.appendChild(info);
+
+    const right = document.createElement("div");
+    right.className = "up-right";
+    if (it.status === "uploading") {
+      const prog = document.createElement("progress");
+      prog.max = 100;
+      prog.value = it.pct || 0;
+      it.progEl = prog;
+      right.appendChild(prog);
+    } else if (it.status === "done") {
+      const ok = document.createElement("span");
+      ok.className = "up-ok";
+      ok.textContent = "✓ загружено";
+      right.appendChild(ok);
+    } else if (it.status === "error") {
+      const err = document.createElement("span");
+      err.className = "up-err";
+      err.textContent = it.error || "ошибка";
+      err.title = it.error || "";
+      right.appendChild(err);
+      const retry = document.createElement("button");
+      retry.className = "icon";
+      retry.textContent = "↻";
+      retry.title = "Повторить";
+      retry.addEventListener("click", () => {
+        it.status = "pending";
+        it.error = null;
+        renderQueue();
+      });
+      right.appendChild(retry);
+    } else {
+      // pending
+      const x = document.createElement("button");
+      x.className = "icon danger";
+      x.textContent = "×";
+      x.title = "Убрать из очереди";
+      x.addEventListener("click", () => {
+        URL.revokeObjectURL(it.url);
+        uploadItems = uploadItems.filter((y) => y !== it);
+        renderQueue();
+      });
+      right.appendChild(x);
+    }
+    li.appendChild(right);
+    it.el = li;
+    ul.appendChild(li);
+  }
+}
+
+// Извлекает из файла миниатюру и длительность (без блокировки UI).
+function probeFile(it) {
+  return new Promise((resolve) => {
+    const video = document.createElement("video");
+    video.preload = "metadata";
+    video.muted = true;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      URL.revokeObjectURL(it.url);
+      video.src = "";
+      resolve();
+    };
+    video.onloadedmetadata = () => {
+      it.duration = isFinite(video.duration) ? video.duration : null;
+      // Кадр через ~1 секунду (или в середине) — на canvas.
+      video.onseeked = () => {
+        try {
+          const c = document.createElement("canvas");
+          const w = 160;
+          const ratio = video.videoWidth ? w / video.videoWidth : 1;
+          c.width = w;
+          c.height = Math.max(1, Math.round((video.videoHeight || 90) * ratio));
+          c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+          it.thumb = c.toDataURL("image/jpeg", 0.6);
+        } catch {
+          it.thumb = null; // защищённые/битые файлы — просто без картинки
+        }
+        renderQueue();
+        finish();
+      };
+      try {
+        video.currentTime = Math.min(1, (video.duration || 2) * 0.25);
+      } catch {
+        finish();
+      }
+    };
+    video.onerror = finish; // не mp4 или повреждён — грузим без превью
+    setTimeout(finish, 8000); // страховка от зависшего metadata
+    video.src = it.url;
+  });
+}
+
+$("#media-file").addEventListener("change", async () => {
+  const input = $("#media-file");
+  const files = Array.from(input.files || []);
+  input.value = "";
+  for (const file of files) {
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
+    if (ext !== "mp4") {
+      toast(`«${file.name}» пропущен: принимается только mp4`, true);
+      continue;
+    }
+    const it = { file, url: URL.createObjectURL(file), duration: null, thumb: null, status: "pending", pct: 0 };
+    uploadItems.push(it);
+    probeFile(it).then(renderQueue); // подставит миниатюру/длительность позже
+  }
+  renderQueue();
 });
+
+$("#media-clear").addEventListener("click", () => {
+  for (const it of uploadItems) URL.revokeObjectURL(it.url);
+  uploadItems = [];
+  renderQueue();
+});
+
+$("#media-upload").addEventListener("click", async () => {
+  const pending = uploadItems.filter((it) => it.status === "pending" || it.status === "error");
+  if (!pending.length) return;
+  $("#media-upload").disabled = true;
+  let okCount = 0;
+  for (const it of pending) {
+    const err = await uploadOne(it);
+    if (!err) okCount++;
+  }
+  renderQueue();
+  await refreshMedia();
+  const bad = uploadItems.filter((it) => it.status === "error").length;
+  toast(bad ? `Загружено ${okCount} из ${pending.length}, ошибки показаны в очереди` : `Загружено файлов: ${okCount}`);
+  // Успешные убираем через пару секунд, чтобы статус успели увидеть.
+  setTimeout(() => {
+    for (const it of [...uploadItems]) {
+      if (it.status === "done") {
+        URL.revokeObjectURL(it.url);
+        uploadItems = uploadItems.filter((y) => y !== it);
+      }
+    }
+    renderQueue();
+  }, 2500);
+});
+
+// Загружает один файл; возвращает текст ошибки или null при успехе.
+function uploadOne(it) {
+  return new Promise((resolve) => {
+    it.status = "uploading";
+    it.pct = 0;
+    renderQueue();
+
+    const xhr = new XMLHttpRequest();
+    it.xhr = xhr;
+    const fd = new FormData();
+    if (it.duration != null) fd.append("duration", String(it.duration));
+    fd.append("file", it.file, it.file.name);
+    xhr.open("POST", "/api/media");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        it.pct = Math.round((e.loaded / e.total) * 100);
+        if (it.progEl) it.progEl.value = it.pct;
+      }
+    };
+    xhr.onload = () => {
+      it.xhr = null;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        it.status = "done";
+        resolve(null);
+      } else {
+        let msg = "HTTP " + xhr.status;
+        try { msg = JSON.parse(xhr.responseText).error || msg; } catch { /* */ }
+        it.status = "error";
+        it.error = msg;
+        resolve(msg);
+      }
+    };
+    xhr.onerror = () => {
+      it.xhr = null;
+      it.status = "error";
+      it.error = "сеть недоступна";
+      resolve(it.error);
+    };
+    xhr.onabort = () => {
+      it.xhr = null;
+      it.status = "pending";
+      resolve("отменено");
+    };
+    xhr.send(fd);
+  });
+}
 
 // ---------- плейлисты ----------
 
@@ -379,7 +580,8 @@ function fillMediaSelect() {
   for (const m of media) {
     const opt = document.createElement("option");
     opt.value = m.id;
-    opt.textContent = `#${m.id} ${m.filename}`;
+    const dur = m.duration ? ` · ${fmtDur(m.duration)}` : "";
+    opt.textContent = `#${m.id} ${m.filename}${dur}`;
     sel.appendChild(opt);
   }
 }
