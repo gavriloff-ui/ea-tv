@@ -31,6 +31,26 @@ pub struct Device {
     pub status: PlayerStatus,
     /// Время последнего снятого скриншота экрана (ISO-8601), если есть.
     pub screenshot_at: Option<String>,
+    /// Время работы плеера с последнего запуска, секунды (из heartbeat).
+    #[serde(default)]
+    pub uptime_secs: u64,
+    /// Расписание сна/пробуждения, если задано.
+    #[serde(default)]
+    pub schedule: Option<DeviceSchedule>,
+}
+
+/// Расписание работы устройства: во сколько уснуть и во сколько проснуться.
+///
+/// Дни недели — битовая маска: Пн=1, Вт=2, ..., Вс=64; 0 — каждый день.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeviceSchedule {
+    /// Время пробуждения, "HH:MM" (локальное время устройства).
+    pub wake_time: String,
+    /// Время отхода ко сну, "HH:MM" (локальное время устройства).
+    pub sleep_time: String,
+    /// Дни работы (битовая маска, 0 — каждый день).
+    #[serde(default)]
+    pub days: u8,
 }
 
 /// Медиафайл — рекламный ролик.
@@ -99,6 +119,9 @@ pub enum PlayerCommand {
     Volume { value: u8 },
     Reload,
     Screenshot,
+    /// Уйти в сон (S3). Пробуждение — по расписанию (RTC-таймер в
+    /// планировщике Windows) или кнопкой питания.
+    Sleep,
 }
 
 /// Heartbeat плеера: статус + что сейчас играет.
@@ -108,6 +131,9 @@ pub struct Heartbeat {
     pub status: PlayerStatus,
     pub current_media: Option<i64>,
     pub error: Option<String>,
+    /// Время работы плеера с запуска, секунды (для дашборда).
+    #[serde(default)]
+    pub uptime_secs: u64,
 }
 
 /// Ожидающая выполнения команда (id нужен для ack).
@@ -125,6 +151,9 @@ pub struct PlayerStateResponse {
     pub commands: Vec<PendingCommand>,
     /// Громкость устройства — плеер применяет её при старте и после изменений.
     pub volume: u8,
+    /// Расписание сна/пробуждения (None — расписание не задано).
+    #[serde(default)]
+    pub schedule: Option<DeviceSchedule>,
 }
 
 /// Результат выполнения команды (`POST /api/player/ack`).

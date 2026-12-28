@@ -99,6 +99,7 @@ async fn main() {
         .route("/api/devices", get(api::list_devices))
         .route("/api/devices/{id}", put(api::update_device))
         .route("/api/devices/{id}/playlist", axum::routing::put(api::assign_playlist))
+        .route("/api/devices/{id}/schedule", axum::routing::put(api::set_schedule))
         .route("/api/devices/{id}/command", axum::routing::post(api::send_command))
         .route("/api/devices/{id}/screenshot", get(api::get_screenshot))
         .route("/api/player/state", get(api::player_state))

@@ -1,4 +1,5 @@
-//! EA-TV player — плеер для ТВ: fullscreen-киоск, очередь mp4, запрет сна, автозапуск.
+//! EA-TV player — плеер для ТВ: fullscreen-киоск, очередь mp4, запрет сна, автозапуск,
+//! сон по расписанию.
 //!
 //! Использование:
 //!   ea-tv-player.exe                                — сервер и очередь из config.json
@@ -9,6 +10,11 @@
 //!
 //! config.json рядом с exe: {"server": "http://...", "video": "C:\\ads\\ad.mp4"}
 //! device_id генерируется при первом запуске и дописывается в config.json.
+//!
+//! Сон: команда с сервера или расписание (отбой) — уход в S3; пробуждение —
+//! RTC-таймер (задача «EA-TV-Wake» в планировщике Windows) или кнопка питания.
+//! Второй экземпляр плеера не запускается (именованный мьютекс) — это защита
+//! от дублирования при пробуждении по задаче планировщика.
 //!
 //! Выход из киоска: Alt+F4 или Esc.
 
@@ -43,6 +49,8 @@ pub enum SyncEvent {
     Command(i64, PlayerCommand),
     /// Громкость с сервера, 0..=100.
     Volume(u8),
+    /// Расписание сказало «пора спать» — уйти в S3.
+    Sleep,
 }
 
 struct App {
@@ -149,6 +157,15 @@ impl ApplicationHandler<SyncEvent> for App {
             SyncEvent::Volume(vol) => {
                 self.eval_js(&format!("setVolume({vol})"));
             }
+            SyncEvent::Sleep => {
+                // Расписание: уход в сон из потока синхронизации. Уводим
+                // SetSuspendState в поток — он «зависнет» до пробуждения.
+                tracing::info!("расписание: ухожу в сон");
+                std::thread::Builder::new()
+                    .name("sleep".into())
+                    .spawn(|| sync::go_to_sleep())
+                    .ok();
+            }
             SyncEvent::Command(id, cmd) => {
                 // JS-команды выполняем сразу (webview — не Send), ack и
                 // скриншот уводим в поток, чтобы не блокировать цикл окон.
@@ -159,6 +176,7 @@ impl ApplicationHandler<SyncEvent> for App {
                     PlayerCommand::Volume { value } => Some(format!("setVolume({value})")),
                     PlayerCommand::Reload => Some("location.reload();".to_string()),
                     PlayerCommand::Screenshot => None,
+                    PlayerCommand::Sleep => None,
                 };
                 if let Some(js) = js {
                     self.eval_js(&js);
@@ -178,14 +196,19 @@ impl ApplicationHandler<SyncEvent> for App {
                             },
                             _ => Ok(()),
                         };
+                        let ok = result.is_ok();
                         if let Some(server) = &server {
                             sync::ack(
                                 server,
                                 &device_id,
                                 id,
-                                result.is_ok(),
+                                ok,
                                 result.err().map(|e| e.to_string()),
                             );
+                        }
+                        // Сон — после ack: до отправки результата ПК ещё «жив».
+                        if ok && matches!(cmd, PlayerCommand::Sleep) {
+                            sync::go_to_sleep();
                         }
                     })
                     .ok();
@@ -222,6 +245,23 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut cfg = sync::load_config();
+
+    // Единственный экземпляр: задача планировщика «EA-TV-Wake» при пробуждении
+    // запускает exe заново — второй экземпляр сразу выходит, чтобы не было
+    // двух окон и двух опросов сервера от одного устройства.
+    #[cfg(windows)]
+    let _player_mutex = {
+        use windows::core::w;
+        use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+        use windows::Win32::System::Threading::CreateMutexW;
+        let mutex = unsafe { CreateMutexW(None, false, w!("Local\\EA-TV-Player-SingleInstance")) }?;
+        if unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS {
+            println!("Экземпляр плеера уже запущен — выходим.");
+            return Ok(());
+        }
+        // Дескриптор держим до конца процесса (ОС закроет его при выходе).
+        mutex
+    };
 
     // Логи: <каталог exe>/logs/player.log.YYYY-MM-DD + консоль.
     if let Ok(dir) = exe_dir() {

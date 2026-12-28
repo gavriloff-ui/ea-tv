@@ -24,14 +24,15 @@
   <section id="tab-devices" class="tab-page active">
     <table>
       <thead>
-        <tr><th>Имя</th><th>IP</th><th>Плейлист</th><th>Громкость</th><th>Статус</th><th>Последний сигнал</th><th>Управление</th><th>Экран</th></tr>
+        <tr><th>Имя</th><th>IP</th><th>Плейлист</th><th>Громкость</th><th>Статус</th><th>Последний сигнал</th><th>Работает</th><th>Расписание</th><th>Управление</th><th>Экран</th></tr>
       </thead>
       <tbody id="devices-body"></tbody>
     </table>
     <p class="hint">Плееры появляются здесь автоматически при первом запуске.
     Кликните по имени, чтобы переименовать; плейлист назначается выпадающим списком.
     Кнопки пульта доходят до плеера за ~5 секунд; «Снимок» показывает миниатюру экрана
-    (клик по миниатюре — открыть на весь размер).</p>
+    (клик по миниатюре — открыть на весь размер). «🌙 Сон» усыпляет ПК; расписание
+    («Пробуждение/Сон») включает ночной сон и утреннее пробуждение по RTC-таймеру.</p>
   </section>
 
   <!-- Библиотека -->
@@ -126,6 +127,31 @@
       <button id="dup-cancel">Отмена</button>
       <button id="dup-anyway">Загрузить всё равно</button>
       <button id="dup-skip" class="primary">Пропустить дубликаты</button>
+    </div>
+  </div>
+</div>
+<div id="schedule-modal" class="modal confirm-layer" hidden>
+  <div class="confirm-box">
+    <div id="schedule-title" class="confirm-text">Расписание</div>
+    <div class="sched-form">
+      <label>Пробуждение в <input type="time" id="sched-wake"></label>
+      <label>Отбой в <input type="time" id="sched-sleep"></label>
+      <div class="sched-days" id="sched-days">
+        <label><input type="checkbox" value="1"> Пн</label>
+        <label><input type="checkbox" value="2"> Вт</label>
+        <label><input type="checkbox" value="4"> Ср</label>
+        <label><input type="checkbox" value="8"> Чт</label>
+        <label><input type="checkbox" value="16"> Пт</label>
+        <label><input type="checkbox" value="32"> Сб</label>
+        <label><input type="checkbox" value="64"> Вс</label>
+      </div>
+      <p class="hint">Ничего не отмечено — каждый день. Время — локальное на ТВ-ПК.
+      Плеер сам уснёт в «отбой» и зарегистрирует в Windows задачу пробуждения (RTC-таймер) на «пробуждение».</p>
+    </div>
+    <div class="confirm-actions">
+      <button id="sched-clear" class="danger">Убрать расписание</button>
+      <button id="sched-cancel">Отмена</button>
+      <button id="sched-save" class="primary">Сохранить</button>
     </div>
   </div>
 </div>

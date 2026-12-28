@@ -1,15 +1,24 @@
-//! Синхронизация с сервером: плейлист, кэш роликов, heartbeat, оффлайн-режим.
+//! Синхронизация с сервером: плейлист, кэш роликов, heartbeat, оффлайн-режим,
+//! расписание сна/пробуждения.
 //!
 //! Работает в отдельном потоке: раз в несколько секунд опрашивает
 //! `GET /api/player/state`, докачивает недостающие ролики в `cache/` и
 //! шлёт события в цикл окон (winit proxy). Если сервер недоступен —
 //! играет из кэша (последняя известная очередь хранится в `cache/queue.json`).
+//!
+//! Расписание (v0.6.0): в назначенное «отбой» плеер усыпляет ПК (S3),
+//! а на «пробуждение» регистрируется задача в планировщике Windows
+//! (RTC-таймер, WakeToRun) — она поднимает ПК из сна без WOL.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use serde::{Deserialize, Serialize};
-use shared::{Heartbeat, PlayerStateResponse, PlayerStatus};
+use shared::{DeviceSchedule, Heartbeat, PlayerStateResponse, PlayerStatus};
 use winit::event_loop::EventLoopProxy;
 
 use crate::SyncEvent;
@@ -76,11 +85,23 @@ pub fn spawn(proxy: EventLoopProxy<SyncEvent>, cfg: Config) {
     std::thread::Builder::new()
         .name("sync".into())
         .spawn(move || {
+            let start = Instant::now(); // для uptime в heartbeat
             let mut last_sig: Option<String> = None;
             let mut last_vol: Option<u8> = None;
+            let mut last_min: Option<u32> = None; // локальные минуты суток (для «отбоя»)
+            let mut last_sched: Option<String> = None; // подпись расписания (для задачи сна)
             loop {
                 let sig = match &cfg.server {
-                    Some(url) => poll_server(&proxy, url, &cfg, &mut last_sig, &mut last_vol),
+                    Some(url) => poll_server(
+                        &proxy,
+                        url,
+                        &cfg,
+                        &mut last_sig,
+                        &mut last_vol,
+                        start,
+                        &mut last_min,
+                        &mut last_sched,
+                    ),
                     None => {
                         // Локальный режим: один раз отдать видео из конфига.
                         if let Some(video) = &cfg.video {
@@ -99,6 +120,164 @@ pub fn spawn(proxy: EventLoopProxy<SyncEvent>, cfg: Config) {
         .expect("поток синхронизации не запущен");
 }
 
+/// Локальные «минуты суток» и день недели (Пн=0..Вс=6) по системным часам.
+fn local_now() -> (u32, u32) {
+    use chrono::{Datelike, Timelike};
+    let d = chrono::Local::now();
+    let mins = d.hour() * 60 + d.minute();
+    // weekday(): Пн=1..Вс=7 — переводим в Пн=0..Вс=6.
+    (mins, d.weekday().number_from_monday() - 1)
+}
+
+/// «HH:MM» → минуты суток; None при разборе ошибки.
+fn hhmm_to_min(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+/// Расписание: зарегистрировать/обновить задачу пробуждения и, если пора,
+/// отправить плеер спать. Вызывается каждый опрос.
+fn apply_schedule(
+    proxy: &EventLoopProxy<SyncEvent>,
+    schedule: &Option<DeviceSchedule>,
+    last_min: &mut Option<u32>,
+    last_sched: &mut Option<String>,
+) {
+    // Задача в планировщике — пересоздаём только при изменении расписания.
+    let sig = schedule
+        .as_ref()
+        .map(|s| format!("{}|{}|{}", s.wake_time, s.sleep_time, s.days));
+    if sig != *last_sched {
+        *last_sched = sig.clone();
+        match schedule {
+            Some(s) => match register_wake_task(s) {
+                Ok(()) => tracing::info!(
+                    "расписание: отбой {}, пробуждение {} — задача «EA-TV-Wake» зарегистрирована",
+                    s.sleep_time,
+                    s.wake_time
+                ),
+                Err(e) => tracing::warn!("не удалось зарегистрировать задачу пробуждения: {e}"),
+            },
+            None => {
+                remove_wake_task();
+                tracing::info!("расписание убрано — задача «EA-TV-Wake» удалена");
+            }
+        }
+    }
+
+    let Some(sched) = schedule else {
+        *last_min = None;
+        return;
+    };
+    let (now_min, weekday) = local_now();
+    let prev = last_min.replace(now_min);
+    // День работы: маска 0 — каждый день; иначе бит дня (Пн=1..Вс=64).
+    let day_ok = sched.days == 0 || (sched.days & (1 << weekday)) != 0;
+    if !day_ok {
+        return;
+    }
+    let (Some(sleep_at), Some(prev)) = (hhmm_to_min(&sched.sleep_time), prev) else {
+        return;
+    };
+    // Сон при «пересечении» времени отбоя: prev <= sleep < now (оба в минутах
+    // суток). После пробуждения часы прыгают вперёд (now < prev) — не спим.
+    let crossed = if now_min >= prev {
+        prev <= sleep_at && sleep_at < now_min
+    } else {
+        false // скачок часов (проснулись после сна) — пропускаем
+    };
+    if crossed {
+        tracing::info!("расписание: время отбоя {} — ухожу в сон", sched.sleep_time);
+        let _ = proxy.send_event(SyncEvent::Sleep);
+    }
+}
+
+/// Задача планировщика Windows «EA-TV-Wake»: ежедневный запуск плеера в
+/// wake_time с RTC-таймером (WakeToRun) — будит ПК из S3 без WOL.
+#[cfg(windows)]
+fn register_wake_task(sched: &DeviceSchedule) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let script = format!(
+        "$a = New-ScheduledTaskAction -Execute '{}'; \
+         $t = New-ScheduledTaskTrigger -Daily -At '{}'; \
+         $s = New-ScheduledTaskSettingsSet -WakeToRun -AllowStartIfOnBatteries \
+              -DontStopIfGoingOnBatteries; \
+         Register-ScheduledTask -TaskName 'EA-TV-Wake' -Action $a -Trigger $t \
+             -Settings $s -Force | Out-Null",
+        exe.display(),
+        sched.wake_time
+    );
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .status()?;
+    anyhow::ensure!(status.success(), "Register-ScheduledTask завершился с ошибкой");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn register_wake_task(_sched: &DeviceSchedule) -> anyhow::Result<()> {
+    anyhow::bail!("расписание работает только на Windows")
+}
+
+#[cfg(windows)]
+fn remove_wake_task() {
+    let script = "Unregister-ScheduledTask -TaskName 'EA-TV-Wake' -Confirm:$false -ErrorAction SilentlyContinue";
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .creation_flags(0x0800_0000)
+        .status();
+}
+
+#[cfg(not(windows))]
+fn remove_wake_task() {}
+
+/// Уснуть (S3). Блокирует поток до пробуждения: при S3 процесс «замирает»
+/// вместе с системой и продолжает с того же места.
+///
+/// ES_SYSTEM_REQUIRED, который держит главный поток, не мешает: он блокирует
+/// только автоматический сон по простою, явный SetSuspendState проходит.
+#[cfg(windows)]
+pub fn go_to_sleep() {
+    use windows::Win32::System::Power::SetSuspendState;
+    // (Hibernate = нет, ForceCritical = нет, DisableWakeEvent = нет —
+    //  RTC-таймер из задачи «EA-TV-Wake» должен сработать.)
+    let (ok, err) = unsafe {
+        let ok = SetSuspendState(0, 0, 0);
+        (ok, windows::Win32::Foundation::GetLastError())
+    };
+    if ok == 0 {
+        tracing::error!("SetSuspendState: код ошибки {}", err.0);
+    } else {
+        tracing::info!("сон завершён — система проснулась");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn go_to_sleep() {
+    tracing::warn!("сон доступен только на Windows");
+}
+
 /// Один опрос сервера; возвращает подпись очереди (для дедупликации).
 fn poll_server(
     proxy: &EventLoopProxy<SyncEvent>,
@@ -106,6 +285,9 @@ fn poll_server(
     cfg: &Config,
     last_sig: &mut Option<String>,
     last_vol: &mut Option<u8>,
+    start: Instant,
+    last_min: &mut Option<u32>,
+    last_sched: &mut Option<String>,
 ) -> Option<String> {
     let device_id = cfg.device_id.clone().unwrap_or_default();
     let result = fetch_state(server, &device_id);
@@ -123,6 +305,8 @@ fn poll_server(
                 *last_vol = Some(state.volume);
                 let _ = proxy.send_event(SyncEvent::Volume(state.volume));
             }
+            // Расписание сна/пробуждения: задача в планировщике + авто сон.
+            apply_schedule(proxy, &state.schedule, last_min, last_sched);
 
             let queue = match &state.playlist {
                 Some(detail) => {
@@ -169,7 +353,7 @@ fn poll_server(
                 }
             }
 
-            let _ = send_heartbeat(server, &device_id, status, hb_error);
+            let _ = send_heartbeat(server, &device_id, status, hb_error, start.elapsed().as_secs());
         }
         Err(e) => {
             tracing::warn!("сервер недоступен ({e}) — играю из кэша");
@@ -202,12 +386,14 @@ fn send_heartbeat(
     device_id: &str,
     status: PlayerStatus,
     error: Option<String>,
+    uptime_secs: u64,
 ) -> anyhow::Result<()> {
     let hb = Heartbeat {
         device_id: device_id.to_string(),
         status,
         current_media: None,
         error,
+        uptime_secs,
     };
     let resp = ureq::post(&format!("{server}/api/player/heartbeat"))
         .timeout(Duration::from_secs(10))

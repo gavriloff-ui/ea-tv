@@ -12,8 +12,8 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use shared::{
-    AckCommand, Device, Heartbeat, Media, PendingCommand, PlayerCommand, PlayerStateResponse,
-    PlayerStatus, Playlist, PlaylistDetail, PlaylistItem,
+    AckCommand, Device, DeviceSchedule, Heartbeat, Media, PendingCommand, PlayerCommand,
+    PlayerStateResponse, PlayerStatus, Playlist, PlaylistDetail, PlaylistItem,
 };
 
 use crate::media;
@@ -703,6 +703,12 @@ async fn fetch_items(pool: &SqlitePool, playlist_id: i64) -> Result<Vec<Playlist
 
 // ---------- устройства и плеер ----------
 
+/// SELECT устройств с расписанием (LEFT JOIN — расписание может отсутствовать).
+const DEVICE_SELECT: &str = "SELECT d.id, d.name, d.ip, d.playlist_id, d.volume, \
+     d.last_seen, d.status, d.screenshot_at, d.uptime_secs, \
+     s.wake_time, s.sleep_time, s.days \
+     FROM devices d LEFT JOIN device_schedules s ON s.device_id = d.id";
+
 #[derive(sqlx::FromRow)]
 struct DeviceRow {
     id: String,
@@ -713,6 +719,10 @@ struct DeviceRow {
     last_seen: Option<String>,
     status: String,
     screenshot_at: Option<String>,
+    uptime_secs: Option<i64>,
+    wake_time: Option<String>,
+    sleep_time: Option<String>,
+    days: Option<i64>,
 }
 
 impl From<DeviceRow> for Device {
@@ -731,6 +741,15 @@ impl From<DeviceRow> for Device {
                 _ => PlayerStatus::Offline,
             },
             screenshot_at: r.screenshot_at,
+            uptime_secs: r.uptime_secs.unwrap_or(0).max(0) as u64,
+            schedule: match (r.wake_time, r.sleep_time) {
+                (Some(wake), Some(sleep)) => Some(DeviceSchedule {
+                    wake_time: wake,
+                    sleep_time: sleep,
+                    days: r.days.unwrap_or(0).max(0) as u8,
+                }),
+                _ => None,
+            },
         }
     }
 }
@@ -755,13 +774,22 @@ async fn upsert_device(pool: &SqlitePool, id: &str, ip: Option<&str>) -> Result<
 
 /// GET /api/devices
 pub async fn list_devices(State(state): State<AppState>) -> Result<Json<Vec<Device>>, ApiError> {
-    let rows = sqlx::query_as::<_, DeviceRow>(
-        "SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices ORDER BY name",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
+    let rows = sqlx::query_as::<_, DeviceRow>(&format!("{DEVICE_SELECT} ORDER BY d.name"))
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal)?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+/// Дочитать устройство (с расписанием) по id; 404, если нет.
+async fn fetch_device_row(pool: &SqlitePool, id: &str) -> Result<DeviceRow, ApiError> {
+    let row: Option<DeviceRow> =
+        sqlx::query_as(&format!("{DEVICE_SELECT} WHERE d.id = ?"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    row.ok_or((StatusCode::NOT_FOUND, "устройство не найдено".into()))
 }
 
 #[derive(Deserialize)]
@@ -776,15 +804,7 @@ pub async fn assign_playlist(
     Path(id): Path<String>,
     Json(body): Json<AssignPlaylist>,
 ) -> Result<Json<Device>, ApiError> {
-    let device: Option<DeviceRow> =
-        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal)?;
-    if device.is_none() {
-        return Err((StatusCode::NOT_FOUND, "устройство не найдено".into()));
-    }
+    fetch_device_row(&state.pool, &id).await?; // 404, если устройства нет
     if let Some(pid) = body.playlist_id {
         fetch_playlist(&state.pool, pid).await?; // 404, если плейлиста нет
         sqlx::query("UPDATE devices SET playlist_id = ? WHERE id = ?")
@@ -800,12 +820,7 @@ pub async fn assign_playlist(
             .await
             .map_err(internal)?;
     }
-    let row: DeviceRow =
-        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(internal)?;
+    let row = fetch_device_row(&state.pool, &id).await?;
     Ok(Json(row.into()))
 }
 
@@ -851,12 +866,76 @@ pub async fn update_device(
             .await
             .map_err(internal)?;
     }
-    let row: DeviceRow =
-        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status, screenshot_at FROM devices WHERE id = ?")
+    let row = fetch_device_row(&state.pool, &id).await?;
+    Ok(Json(row.into()))
+}
+
+#[derive(Deserialize)]
+pub struct SetSchedule {
+    /// "HH:MM" (локальное время устройства); None — удалить расписание.
+    pub wake_time: Option<String>,
+    pub sleep_time: Option<String>,
+    /// Дни работы (битовая маска, 0 — каждый день).
+    #[serde(default)]
+    pub days: u8,
+}
+
+fn validate_hhmm(s: &str) -> Result<(), ApiError> {
+    let bad = || (StatusCode::UNPROCESSABLE_ENTITY, "время в формате ЧЧ:ММ".into());
+    let (h, m) = s.split_once(':').ok_or_else(bad)?;
+    let ok = h.len() == 2
+        && m.len() == 2
+        && h.parse::<u8>().map(|v| v < 24).unwrap_or(false)
+        && m.parse::<u8>().map(|v| v < 60).unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(bad())
+    }
+}
+
+/// PUT /api/devices/{id}/schedule — расписание сна/пробуждения;
+/// wake_time = null — удалить расписание.
+pub async fn set_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetSchedule>,
+) -> Result<Json<Device>, ApiError> {
+    fetch_device_row(&state.pool, &id).await?; // 404, если устройства нет
+    match (&body.wake_time, &body.sleep_time) {
+        (Some(w), Some(s)) => {
+            validate_hhmm(w)?;
+            validate_hhmm(s)?;
+            sqlx::query(
+                "INSERT INTO device_schedules (device_id, wake_time, sleep_time, days) \
+                 VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(device_id) DO UPDATE SET \
+                   wake_time = excluded.wake_time, sleep_time = excluded.sleep_time, \
+                   days = excluded.days",
+            )
             .bind(&id)
-            .fetch_one(&state.pool)
+            .bind(w)
+            .bind(s)
+            .bind(body.days as i64)
+            .execute(&state.pool)
             .await
             .map_err(internal)?;
+        }
+        (None, None) => {
+            sqlx::query("DELETE FROM device_schedules WHERE device_id = ?")
+                .bind(&id)
+                .execute(&state.pool)
+                .await
+                .map_err(internal)?;
+        }
+        _ => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "укажите оба времени или уберите расписание целиком".into(),
+            ))
+        }
+    }
+    let row = fetch_device_row(&state.pool, &id).await?;
     Ok(Json(row.into()))
 }
 
@@ -887,11 +966,15 @@ pub async fn player_state(
         id: i64,
         command: String,
     }
+    // Команды старше 10 минут не доставляем: «устаревшая» команда (особенно
+    // сон) не должна сработать, когда устройство вернулось в сеть через часы.
+    let cutoff = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
     let commands: Vec<PendingCommand> =
         sqlx::query_as::<_, CommandRow>(
-            "SELECT id, command FROM commands WHERE device_id = ? AND status = 'pending' ORDER BY id",
+            "SELECT id, command FROM commands WHERE device_id = ? AND status = 'pending' AND created_at >= ? ORDER BY id",
         )
         .bind(&q.device)
+        .bind(&cutoff)
         .fetch_all(&state.pool)
         .await
         .map_err(internal)?
@@ -910,10 +993,24 @@ pub async fn player_state(
             .await
             .map_err(internal)?;
 
+    let sched: Option<(String, String, i64)> =
+        sqlx::query_as(
+            "SELECT wake_time, sleep_time, days FROM device_schedules WHERE device_id = ?",
+        )
+        .bind(&q.device)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?;
+
     Ok(Json(PlayerStateResponse {
         playlist,
         commands,
         volume: volume.map(|(v,)| v as u8).unwrap_or(80),
+        schedule: sched.map(|(wake_time, sleep_time, days)| DeviceSchedule {
+            wake_time,
+            sleep_time,
+            days: days.max(0) as u8,
+        }),
     }))
 }
 
@@ -944,9 +1041,10 @@ pub async fn heartbeat(
         PlayerStatus::Error => "error",
         PlayerStatus::Offline => "offline",
     };
-    sqlx::query("UPDATE devices SET status = ?, last_seen = ? WHERE id = ?")
+    sqlx::query("UPDATE devices SET status = ?, last_seen = ?, uptime_secs = ? WHERE id = ?")
         .bind(status)
         .bind(&now)
+        .bind(hb.uptime_secs.min(i64::MAX as u64) as i64)
         .bind(&hb.device_id)
         .execute(&state.pool)
         .await
@@ -993,6 +1091,13 @@ pub async fn send_command(
         return Err((StatusCode::NOT_FOUND, "устройство не найдено".into()));
     }
     let now = chrono::Utc::now().to_rfc3339();
+    // Просроченные (>10 мин) команды этого устройства удаляем — в очереди не копятся.
+    let cutoff = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    let _ = sqlx::query("DELETE FROM commands WHERE device_id = ? AND status = 'pending' AND created_at < ?")
+        .bind(&id)
+        .bind(&cutoff)
+        .execute(&state.pool)
+        .await;
     let res = sqlx::query(
         "INSERT INTO commands (device_id, command, status, created_at) VALUES (?, ?, 'pending', ?)",
     )

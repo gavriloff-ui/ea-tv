@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 
 CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, status);
+
+CREATE TABLE IF NOT EXISTS device_schedules (
+    device_id  TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    wake_time  TEXT NOT NULL,
+    sleep_time TEXT NOT NULL,
+    days       INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 /// Открыть (и при необходимости создать) базу `ea-tv.db` в каталоге данных.
@@ -88,6 +95,16 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
             .execute(&pool)
             .await?;
         sqlx::query("ALTER TABLE media ADD COLUMN height INTEGER")
+            .execute(&pool)
+            .await?;
+    }
+    // Миграция: время работы плеера (v0.6.0) — приходит в heartbeat.
+    let has_col: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'uptime_secs'")
+            .fetch_one(&pool)
+            .await?;
+    if has_col.0 == 0 {
+        sqlx::query("ALTER TABLE devices ADD COLUMN uptime_secs INTEGER")
             .execute(&pool)
             .await?;
     }

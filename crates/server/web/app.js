@@ -104,7 +104,7 @@ async function refreshDevices() {
     const body = $("#devices-body");
     body.innerHTML = "";
     if (!devices.length) {
-      body.innerHTML = '<tr><td colspan="8" class="hint">Устройств пока нет — запустите плеер на ПК с ТВ.</td></tr>';
+      body.innerHTML = '<tr><td colspan="10" class="hint">Устройств пока нет — запустите плеер на ПК с ТВ.</td></tr>';
       return;
     }
     for (const d of devices) {
@@ -174,7 +174,44 @@ async function refreshDevices() {
         mkBtn("⏭", "Следующий ролик", { type: "next" }),
         mkBtn("⟳", "Перезагрузка", { type: "reload" }),
         mkBtn("📷", "Снимок экрана", { type: "screenshot" }),
+        mkBtn("🌙", "Уснуть", { type: "sleep" }),
       );
+      // Сон — необратимая команда (ПК не ответит на пульт до пробуждения) —
+      // спрашиваем подтверждение.
+      ctrl.lastChild.addEventListener("click", async (ev) => {
+        ev.stopImmediatePropagation();
+        if (!(await askConfirm(`Уснуть «${d.name}»? Пробуждение — по расписанию или кнопкой питания.`, "Уснуть"))) return;
+        try {
+          await api(`/api/devices/${encodeURIComponent(d.id)}/command`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ type: "sleep" }),
+          });
+          toast(`«Уснуть» — плеер выполнит за ~5 секунд`);
+        } catch (e) {
+          toast(e.message, true);
+        }
+      }, true);
+
+      // Время работы плеера (секунды из heartbeat); оффлайн — замораживаем
+      // последнее известное значение.
+      const up = document.createElement("td");
+      up.textContent = fmtUptime(d.uptime_secs, d.status === "offline");
+      if (d.uptime_secs) up.title = "С момента запуска плеера (включая время сна)";
+
+      // Расписание сна/пробуждения.
+      const sched = document.createElement("td");
+      const schedBtn = document.createElement("button");
+      schedBtn.className = "icon";
+      if (d.schedule) {
+        schedBtn.textContent = `⏰ ${d.schedule.sleep_time}–${d.schedule.wake_time}`;
+        schedBtn.title = `${daysLabel(d.schedule.days)}. Клик — изменить.`;
+      } else {
+        schedBtn.textContent = "⏰ Задать";
+        schedBtn.title = "Ночной сон и пробуждение по расписанию";
+      }
+      schedBtn.addEventListener("click", () => openScheduleModal(d));
+      sched.appendChild(schedBtn);
 
       // Миниатюра последнего скриншота (cache-bust по screenshot_at).
       const shot = document.createElement("td");
@@ -228,6 +265,8 @@ async function refreshDevices() {
         vol,
         status,
         document.createElement("td").appendChild(document.createTextNode(fmtTime(d.last_seen))).parentNode,
+        up,
+        sched,
         ctrl,
         shot,
       );
@@ -267,6 +306,94 @@ async function renameDevice(td, d) {
 }
 
 // ---------- библиотека ----------
+
+// Время работы: «3д 4ч 12м» / «4ч 12м» / «12м» / «<1м».
+function fmtUptime(secs, stale) {
+  if (secs == null || !isFinite(secs)) return "—";
+  const s = Math.max(0, Math.round(secs));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  let txt;
+  if (d) txt = `${d}д ${h}ч`;
+  else if (h) txt = `${h}ч ${m}м`;
+  else txt = s >= 60 ? `${m}м` : "<1м";
+  return stale ? `${txt}*` : txt;
+}
+
+// Битовая маска дней работы → короткие названия («Пн, Ср»).
+const DAY_NAMES = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+function daysLabel(mask) {
+  if (!mask) return "каждый день";
+  const names = DAY_NAMES.filter((_, i) => mask & (1 << i));
+  return names.length ? names.join(", ") : "каждый день";
+}
+
+// Модалка расписания сна/пробуждения.
+let schedDevice = null;
+
+function openScheduleModal(d) {
+  schedDevice = d;
+  const s = d.schedule;
+  $("#schedule-title").textContent = `Расписание — ${d.name}`;
+  $("#sched-wake").value = s ? s.wake_time : "08:00";
+  $("#sched-sleep").value = s ? s.sleep_time : "22:00";
+  const mask = s ? s.days : 0;
+  $("#sched-days").querySelectorAll("input").forEach((cb) => {
+    cb.checked = Boolean(mask & Number(cb.value));
+  });
+  $("#schedule-modal").hidden = false;
+}
+
+function closeScheduleModal() {
+  $("#schedule-modal").hidden = true;
+  schedDevice = null;
+}
+
+$("#sched-cancel").addEventListener("click", closeScheduleModal);
+$("#schedule-modal").addEventListener("click", (ev) => {
+  if (ev.target === $("#schedule-modal")) closeScheduleModal();
+});
+
+$("#sched-save").addEventListener("click", async () => {
+  if (!schedDevice) return;
+  const wake = $("#sched-wake").value;
+  const sleep = $("#sched-sleep").value;
+  if (!wake || !sleep) {
+    toast("Укажите оба времени", true);
+    return;
+  }
+  const days = Array.from($("#sched-days").querySelectorAll("input:checked"))
+    .reduce((acc, cb) => acc | Number(cb.value), 0);
+  try {
+    await api(`/api/devices/${encodeURIComponent(schedDevice.id)}/schedule`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ wake_time: wake, sleep_time: sleep, days }),
+    });
+    toast(`Расписание сохранено: отбой ${sleep}, пробуждение ${wake} (${daysLabel(days).toLowerCase()})`);
+    closeScheduleModal();
+    refreshDevices();
+  } catch (e) {
+    toast("Не удалось сохранить: " + e.message, true);
+  }
+});
+
+$("#sched-clear").addEventListener("click", async () => {
+  if (!schedDevice) return;
+  try {
+    await api(`/api/devices/${encodeURIComponent(schedDevice.id)}/schedule`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ wake_time: null, sleep_time: null }),
+    });
+    toast("Расписание убрано — плеер вернётся к обычному режиму");
+    closeScheduleModal();
+    refreshDevices();
+  } catch (e) {
+    toast("Не удалось убрать: " + e.message, true);
+  }
+});
 
 let mediaSort = { key: "id", dir: 1 }; // dir: 1 — по возрастанию
 let mediaSel = new Set();              // выбранные id для массового удаления
@@ -761,6 +888,7 @@ $("#video-shot").addEventListener("click", async () => {
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Escape") return;
   if (!$("#dup-modal").hidden) { closeDup("cancel"); return; }
+  if (!$("#schedule-modal").hidden) { closeScheduleModal(); return; }
   if (!$("#confirm-modal").hidden) { closeConfirm(false); return; }
   if (!$("#video-modal").hidden) closeVideo();
 });
