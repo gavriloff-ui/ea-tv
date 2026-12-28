@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EA-TV — панель управления</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>EA-TV</h1>
+  <nav>
+    <button class="tab active" data-tab="devices">Устройства</button>
+    <button class="tab" data-tab="media">Библиотека</button>
+    <button class="tab" data-tab="playlists">Плейлисты</button>
+  </nav>
+  <div id="conn" class="conn ok">сервер доступен</div>
+</header>
+
+<main>
+  <!-- Устройства -->
+  <section id="tab-devices" class="tab-page active">
+    <table>
+      <thead>
+        <tr><th>Имя</th><th>IP</th><th>Плейлист</th><th>Громкость</th><th>Статус</th><th>Последний сигнал</th></tr>
+      </thead>
+      <tbody id="devices-body"></tbody>
+    </table>
+    <p class="hint">Плееры появляются здесь автоматически при первом запуске.
+    Кликните по имени, чтобы переименовать; плейлист назначается выпадающим списком.</p>
+  </section>
+
+  <!-- Библиотека -->
+  <section id="tab-media" class="tab-page">
+    <div class="toolbar">
+      <input type="file" id="media-file" accept=".mp4,video/mp4">
+      <button id="media-upload" class="primary">Загрузить</button>
+      <progress id="media-progress" max="100" value="0" hidden></progress>
+    </div>
+    <table>
+      <thead>
+        <tr><th>#</th><th>Файл</th><th>Размер</th><th>Загружен</th><th></th></tr>
+      </thead>
+      <tbody id="media-body"></tbody>
+    </table>
+  </section>
+
+  <!-- Плейлисты -->
+  <section id="tab-playlists" class="tab-page">
+    <div class="toolbar">
+      <input type="text" id="pl-name" placeholder="Название нового плейлиста">
+      <button id="pl-create" class="primary">Создать</button>
+    </div>
+    <div class="split">
+      <ul id="pl-list" class="pl-list"></ul>
+      <div id="pl-editor" class="pl-editor" hidden>
+        <div class="toolbar">
+          <input type="text" id="pl-edit-name" placeholder="Название">
+          <button id="pl-save" class="primary">Сохранить</button>
+          <button id="pl-delete">Удалить</button>
+        </div>
+        <div class="toolbar">
+          <select id="pl-add-media"></select>
+          <button id="pl-add">Добавить ролик</button>
+        </div>
+        <ol id="pl-items" class="pl-items"></ol>
+        <p id="pl-empty" class="hint">Плейлист пуст — добавьте ролики.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

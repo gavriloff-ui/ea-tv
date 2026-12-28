@@ -327,6 +327,19 @@ pub async fn delete_playlist(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
+    // Нельзя удалить плейлист, назначенный устройству (FK не даст, но лучше понятная ошибка).
+    let refs: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM devices WHERE playlist_id = ?")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    if refs.0 > 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("плейлист назначен устройствам ({} шт.)", refs.0),
+        ));
+    }
     let res = sqlx::query("DELETE FROM playlists WHERE id = ?")
         .bind(id)
         .execute(&state.pool)
@@ -452,6 +465,57 @@ pub async fn assign_playlist(
             .map_err(internal)?;
     } else {
         sqlx::query("UPDATE devices SET playlist_id = NULL WHERE id = ?")
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    }
+    let row: DeviceRow =
+        sqlx::query_as("SELECT id, name, ip, playlist_id, volume, last_seen, status FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    Ok(Json(row.into()))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateDevice {
+    /// None — не менять.
+    pub name: Option<String>,
+    /// None — не менять; 0..=100.
+    pub volume: Option<u8>,
+}
+
+/// PUT /api/devices/{id} — переименовать устройство / задать громкость.
+pub async fn update_device(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateDevice>,
+) -> Result<Json<Device>, ApiError> {
+    if body.volume.is_some_and(|v| v > 100) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "громкость 0..=100".into()));
+    }
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "устройство не найдено".into()));
+    }
+    if let Some(name) = body.name.filter(|n| !n.trim().is_empty()) {
+        sqlx::query("UPDATE devices SET name = ? WHERE id = ?")
+            .bind(name.trim())
+            .bind(&id)
+            .execute(&state.pool)
+            .await
+            .map_err(internal)?;
+    }
+    if let Some(volume) = body.volume {
+        sqlx::query("UPDATE devices SET volume = ? WHERE id = ?")
+            .bind(volume as i64)
             .bind(&id)
             .execute(&state.pool)
             .await

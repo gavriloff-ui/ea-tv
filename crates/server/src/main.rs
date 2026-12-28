@@ -1,7 +1,7 @@
 //! EA-TV server — HTTP-сервер: медиа, плейлисты, API, web-панель.
 //!
-//! Этап 3: REST API (медиа + плейлисты + устройства/плеер), раздача видео
-//! с Range-поддержкой. Web-панель (дашборд) — этап 4.
+//! Этап 4: REST API (медиа + плейлисты + устройства/плеер), раздача видео
+//! с Range-поддержкой, дашборд (web/ встраивается в бинарник через rust-embed).
 
 mod api;
 mod db;
@@ -11,7 +11,41 @@ use std::path::PathBuf;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, put};
+use rust_embed::Embed;
+
+/// Статика дашборда, вшитая в бинарник при сборке (debug-embed в dev-режиме).
+#[derive(Embed)]
+#[folder = "web/"]
+struct Web;
+
+async fn index() -> axum::response::Response {
+    asset_response("index.html")
+}
+
+async fn asset(uri: axum::http::Uri) -> axum::response::Response {
+    let path = uri.path().trim_start_matches('/');
+    asset_response(path)
+}
+
+fn asset_response(path: &str) -> axum::response::Response {
+    match Web::get(path) {
+        Some(file) => {
+            let mime = match path.rsplit_once('.').map(|(_, ext)| ext) {
+                Some("html") => "text/html; charset=utf-8",
+                Some("css") => "text/css; charset=utf-8",
+                Some("js") => "text/javascript; charset=utf-8",
+                _ => "application/octet-stream",
+            };
+            axum::response::Response::builder()
+                .header("Content-Type", mime)
+                .body(axum::body::Body::from(file.data.into_owned()))
+                .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+        }
+        None => (axum::http::StatusCode::NOT_FOUND, "не найдено").into_response(),
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -42,10 +76,14 @@ async fn main() {
         )
         // Устройства и плеер
         .route("/api/devices", get(api::list_devices))
+        .route("/api/devices/{id}", put(api::update_device))
         .route("/api/devices/{id}/playlist", axum::routing::put(api::assign_playlist))
         .route("/api/player/state", get(api::player_state))
         .route("/api/player/heartbeat", axum::routing::post(api::heartbeat))
         .route("/api/player/ack", axum::routing::post(api::ack_command))
+        // Дашборд (статика из бинарника)
+        .route("/style.css", get(asset))
+        .route("/app.js", get(asset))
         // Видео могут быть тяжёлыми — поднимаем лимит тела запроса до 2 GiB.
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
         .with_state(state);
@@ -64,8 +102,4 @@ async fn main() {
     )
     .await
     .expect("сервер аварийно завершился");
-}
-
-async fn index() -> &'static str {
-    "EA-TV server ok"
 }
