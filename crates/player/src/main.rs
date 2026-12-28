@@ -39,6 +39,11 @@ impl ApplicationHandler for App {
         let window = event_loop.create_window(attrs).expect("окно не создано");
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
 
+        // HTML пишем на диск и открываем по file:// — с data:-origin Chromium
+        // запрещает <video src="file://..."> («Not allowed to load local resource»).
+        let html_path = std::env::temp_dir().join("ea-tv-player.html");
+        std::fs::write(&html_path, player_html(&self.video)).expect("не удалось записать HTML");
+
         let webview = wry::WebViewBuilder::new()
             .with_autoplay(true)
             // Свой аргументы замещают дефолтные у wry — перечисляем их все.
@@ -47,7 +52,7 @@ impl ApplicationHandler for App {
                 "--autoplay-policy=no-user-gesture-required ",
                 "--allow-file-access-from-files"
             ))
-            .with_html(&player_html(&self.video))
+            .with_url(&file_url(&html_path))
             .build(&window)
             .expect("WebView2 не запустился (нужен Microsoft Edge WebView2 Runtime)");
 
@@ -146,7 +151,21 @@ fn resolve_video(arg: Option<&String>) -> anyhow::Result<PathBuf> {
     if !path.is_file() {
         anyhow::bail!("видео не найдено: {}", path.display());
     }
-    Ok(path.canonicalize()?)
+    Ok(strip_verbatim_prefix(path.canonicalize()?))
+}
+
+/// canonicalize() на Windows добавляет префикс `\\?\` (и `\\?\UNC\` для сетевых
+/// путей) — в file:// URL такой путь не кодируется корректно, поэтому убираем его.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy().to_string();
+    let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|r| format!(r"\\{r}"))
+        .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+    else {
+        return path;
+    };
+    PathBuf::from(rest)
 }
 
 fn exe_dir() -> anyhow::Result<PathBuf> {
@@ -193,6 +212,7 @@ fn remove_autostart() -> anyhow::Result<()> {
 }
 
 /// HTML-страница плеера: чёрный фон, видео на весь экран, луп, автоперезапуск при ошибке.
+/// При ошибке показывает текст на экране — это видно при установке на ТВ.
 fn player_html(video: &Path) -> String {
     format!(
         r#"<!doctype html>
@@ -202,15 +222,37 @@ fn player_html(video: &Path) -> String {
 <style>
   html, body {{ margin: 0; height: 100%; background: #000; overflow: hidden; }}
   video {{ width: 100%; height: 100%; object-fit: contain; background: #000; }}
+  #err {{
+    display: none; position: fixed; left: 24px; bottom: 24px; right: 24px;
+    color: #f66; font: 20px/1.4 Consolas, monospace; white-space: pre-wrap;
+    background: rgba(0,0,0,.7); padding: 12px;
+  }}
 </style>
 </head>
 <body>
 <video id="v" src="{url}" autoplay playsinline preload="auto"></video>
+<div id="err"></div>
 <script>
   const v = document.getElementById('v');
-  v.play().catch(() => {{ v.muted = true; v.play(); }});
-  // Если файл пропал/повреждён — пробуем перечитать через 3 секунды.
-  v.addEventListener('error', () => setTimeout(() => v.load(), 3000));
+  const err = document.getElementById('err');
+  const MEDIA_ERRORS = {{
+    1: 'загрузка прервана', 2: 'сетевая ошибка (MEDIA_ERR_NETWORK)',
+    3: 'декодирование не удалось (MEDIA_ERR_DECODE)',
+    4: 'источник недоступен (MEDIA_ERR_SRC_NOT_SUPPORTED)',
+  }};
+  function show(t) {{ err.style.display = 'block'; err.textContent = 'EA-TV: ' + t; }}
+  v.play().catch(e => {{ v.muted = true; v.play().catch(e2 => show('play() отклонён: ' + e2)); }});
+  v.addEventListener('error', () => {{
+    const m = v.error;
+    show((m && MEDIA_ERRORS[m.code]) || 'ошибка видео');
+    // Если файл пропал/повреждён — пробуем перечитать через 3 секунды.
+    setTimeout(() => {{ err.style.display = 'none'; v.load(); }}, 3000);
+  }});
+  v.addEventListener('playing', () => {{ err.style.display = 'none'; }});
+  // Диагностика: состояние через 5 секунд после старта.
+  setTimeout(() => {{
+    if (v.readyState < 2) show('нет данных (readyState=' + v.readyState + ', networkState=' + v.networkState + ')');
+  }}, 5000);
 </script>
 </body>
 </html>"#,
@@ -223,11 +265,13 @@ fn file_url(path: &Path) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::from("file:///");
     for &b in path.to_string_lossy().as_bytes() {
-        // Разрешённые символы RFC 3986 для path-компонента + разделители диска.
-        if b.is_ascii_alphanumeric()
+        if b == b'\\' {
+            // Разделители диска приводим к прямым слэшем.
+            out.push('/');
+        } else if b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'-' | b'_' | b'.' | b'~' | b'/' | b'\\' | b':' | b'!' | b'$' | b'&'
+                b'-' | b'_' | b'.' | b'~' | b'/' | b':' | b'!' | b'$' | b'&'
                     | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
             )
         {
@@ -248,10 +292,21 @@ mod tests {
     #[test]
     fn file_url_encodes_spaces_and_cyrillic() {
         let url = file_url(Path::new(r"C:\реклама\ролик 1.mp4"));
-        assert!(url.starts_with("file:///C:/") || url.starts_with("file:///C:\\"));
+        assert!(url.starts_with("file:///C:/"), "получен: {url}");
+        assert!(!url.contains('\\'));
         assert!(!url.contains(' '));
         assert!(url.contains('%'));
         assert!(url.ends_with(".mp4"));
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_removes_windows_prefixes() {
+        let p = strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Temp\a.mp4"));
+        assert_eq!(p, PathBuf::from(r"C:\Temp\a.mp4"));
+        let p = strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\a.mp4"));
+        assert_eq!(p, PathBuf::from(r"\\server\share\a.mp4"));
+        let p = strip_verbatim_prefix(PathBuf::from(r"C:\normal\path.mp4"));
+        assert_eq!(p, PathBuf::from(r"C:\normal\path.mp4"));
     }
 
     #[test]
