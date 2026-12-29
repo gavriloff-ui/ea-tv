@@ -1838,6 +1838,8 @@ async function addItemsToPl(ids) {
 
 async function refreshAll() {
   const tab = activeTab();
+  // Статус обновлений — раз в 10 циклов (~30 секунд), запрос лёгкий.
+  if (++updatePoll % 10 === 1) refreshUpdate();
   if (tab === "devices") {
     // плейлисты нужны для отображения имён — подтянем тихо
     api("/api/playlists").then((p) => (playlists = p)).catch(() => {});
@@ -1862,6 +1864,58 @@ api("/api/version")
     }
   })
   .catch(() => {});
+
+// ---------- автообновление сервера ----------
+
+// Бейдж в шапке: доступен ли новый релиз (опрос раз в ~30 секунд).
+// Клик — подтверждение и перезапуск сервера с новым exe.
+let updateStatus = null;
+let updatePoll = 0;
+
+async function refreshUpdate() {
+  const s = await api("/api/update/status").catch(() => null);
+  if (!s) return;
+  updateStatus = s;
+  const btn = $("#update-btn");
+  if (s.update_available) {
+    btn.hidden = false;
+    btn.className = "update-btn";
+    btn.textContent = `⬆ v${s.latest}`;
+    btn.title =
+      `Доступна версия ${s.latest} (сейчас v${s.version}).` +
+      (s.player_cached ? " Плееры обновятся с сервера сами." : "");
+  } else if (s.error) {
+    // Обновления не найдены из-за ошибки сети — показываем значок с причиной.
+    btn.hidden = false;
+    btn.className = "update-btn bad";
+    btn.textContent = "⬆ ?";
+    btn.title = `Проверка обновлений не удалась: ${s.error}`;
+  } else {
+    btn.hidden = true;
+  }
+}
+
+$("#update-btn").addEventListener("click", async () => {
+  const s = updateStatus;
+  if (!s || !s.update_available) return;
+  if (
+    !(await askConfirm(
+      `Обновить сервер до v${s.latest}? Сервер перезапустится примерно на 10 секунд — панель и плееры будут временно недоступны.`,
+      "Обновить"
+    ))
+  )
+    return;
+  try {
+    const r = await api("/api/update/apply", { method: "POST" });
+    toast(r.message || "Сервер обновляется и перезапускается…");
+    // Сервер уходит на перезапуск: через 15 секунд пробуем переподключиться.
+    setTimeout(() => location.reload(), 15000);
+  } catch (e) {
+    toast("Не удалось обновить: " + e.message, true);
+  }
+});
+
+refreshUpdate();
 
 // Первый рендер активной вкладки + периодическое обновление раз в 3 секунды.
 Promise.all([

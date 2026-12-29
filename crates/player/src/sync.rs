@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
 
 use serde::{Deserialize, Serialize};
-use shared::{DeviceSchedule, Heartbeat, PlayerStateResponse, PlayerStatus};
+use shared::{DeviceSchedule, Heartbeat, PlayerStateResponse, PlayerStatus, UpdateInfo, version_gt};
 use winit::event_loop::EventLoopProxy;
 
 use crate::SyncEvent;
@@ -308,6 +308,10 @@ fn poll_server(
             // Расписание сна/пробуждения: задача в планировщике + авто сон.
             apply_schedule(proxy, &state.schedule, last_min, last_sched);
 
+            // Автообновление: на сервере более новый плеер — скачаем и
+            // перезапустимся; иначе — уборка файлов прошлого обновления.
+            maybe_update(proxy, server, state.update.as_ref());
+
             let queue = match &state.playlist {
                 Some(detail) => {
                     save_queue(&detail.items.iter().map(|i| i.media_id).collect::<Vec<_>>());
@@ -371,6 +375,137 @@ fn poll_server(
         }
     }
     last_sig.clone()
+}
+
+// ---------- Автообновление плеера (v0.7.0) ----------
+
+/// Метка попытки обновления: одна и та же версия — не чаще раза в 24 часа.
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdateAttempt {
+    version: String,
+    /// Unix-время попытки (секунды).
+    at: u64,
+}
+
+fn attempt_path() -> PathBuf {
+    cache_dir().join("update-attempt.json")
+}
+
+/// Удалить exe прошлого обновления (`.old.exe`) — лучший усилиями.
+pub fn cleanup_old_exe() {
+    let Some(dir) = crate::exe_dir().ok() else { return };
+    let old = dir.join("ea-tv-player.old.exe");
+    if old.is_file() {
+        match std::fs::remove_file(&old) {
+            Ok(()) => tracing::info!("старый exe удалён: {}", old.display()),
+            Err(e) => tracing::warn!("не удалось удалить старый exe: {e}"),
+        }
+    }
+}
+
+/// Автообновление: сервер предложил версию новее текущей — скачиваем новый
+/// exe с сервера (сервер — хаб обновлений), подменяем себя и перезапускаемся.
+///
+/// Защита от зацикливания: для одной и той же версии повторяем попытку не
+/// чаще раза в 24 часа (`cache/update-attempt.json`); если после замены
+/// новый exe не запустится — метка не даст бесконечно обновляться обратно.
+fn maybe_update(proxy: &EventLoopProxy<SyncEvent>, server: &str, info: Option<&UpdateInfo>) {
+    let _ = proxy; // перезапуск через новый процесс, событие не нужно
+    let Some(info) = info else {
+        cleanup_old_exe();
+        return;
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    if !version_gt(&info.latest, current) {
+        cleanup_old_exe();
+        return;
+    }
+
+    // Попытка для этой версии была недавно — не повторяем (защита от цикла).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(text) = std::fs::read_to_string(attempt_path()) {
+        if let Ok(a) = serde_json::from_str::<UpdateAttempt>(&text) {
+            if a.version == info.latest && now.saturating_sub(a.at) < 24 * 3600 {
+                tracing::warn!(
+                    "обновление до v{} уже пробовали <24 ч назад — пропускаю",
+                    info.latest
+                );
+                return;
+            }
+        }
+    }
+
+    tracing::info!("доступно обновление плеера v{} → v{}", current, info.latest);
+    let result = (|| -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let dir = exe
+            .parent()
+            .map(|d| d.to_path_buf())
+            .ok_or_else(|| anyhow::anyhow!("неизвестен каталог exe"))?;
+
+        // Полный URL: сервер отдаёт относительный путь, собираем от своей базы.
+        let url = if info.url.starts_with("http") {
+            info.url.clone()
+        } else {
+            format!("{server}{}", info.url)
+        };
+
+        // 1. Скачиваем новый exe рядом с собой во временный файл.
+        let new_path = dir.join("ea-tv-player.new.exe");
+        let _ = std::fs::remove_file(&new_path);
+        let resp = ureq::get(&url)
+            .timeout(Duration::from_secs(600))
+            .call()?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&new_path)?;
+            std::io::copy(&mut resp.into_reader(), &mut file)?;
+            file.flush()?;
+        }
+        let new_size = std::fs::metadata(&new_path)?.len();
+        if let Some(expect) = info.size {
+            if new_size != expect {
+                let _ = std::fs::remove_file(&new_path);
+                anyhow::bail!("размер обновления не совпал: {new_size} из {expect}");
+            }
+        }
+
+        // 2. Метка попытки — ДО подмены: даже если замена упадёт на середине,
+        // цикл «обновился → не запустился → обновились обратно» невозможен.
+        let attempt = UpdateAttempt { version: info.latest.clone(), at: now };
+        let _ = std::fs::create_dir_all(cache_dir());
+        if let Ok(text) = serde_json::to_string(&attempt) {
+            let _ = std::fs::write(attempt_path(), text);
+        }
+
+        // 3. Подмена: текущий exe → .old.exe, новый → на его место.
+        let old_path = dir.join("ea-tv-player.old.exe");
+        let _ = std::fs::remove_file(&old_path);
+        std::fs::rename(&exe, &old_path)?;
+        if let Err(e) = std::fs::rename(&new_path, &exe) {
+            // Не получилось — возвращаем старый exe на место.
+            let _ = std::fs::rename(&old_path, &exe);
+            return Err(e.into());
+        }
+
+        // 4. Запускаем новый процесс (от detached, без окна) и выходим.
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(&dir);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.spawn()?;
+
+        tracing::info!("плеер обновлён до v{} — перезапуск", info.latest);
+        std::process::exit(0);
+    })();
+    if let Err(e) = result {
+        tracing::error!("не удалось обновить плеер: {e}");
+    }
 }
 
 fn fetch_state(server: &str, device_id: &str) -> anyhow::Result<PlayerStateResponse> {

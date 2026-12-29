@@ -254,14 +254,26 @@ fn main() -> anyhow::Result<()> {
         use windows::core::w;
         use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
         use windows::Win32::System::Threading::CreateMutexW;
-        let mutex = unsafe { CreateMutexW(None, false, w!("Local\\EA-TV-Player-SingleInstance")) }?;
-        if unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS {
-            println!("Экземпляр плеера уже запущен — выходим.");
-            return Ok(());
+        // После самообновления новый процесс стартует, пока старый ещё
+        // выходит и держит мьютекс — ждём освобождения до ~10 секунд.
+        let mut attempts = 0u32;
+        loop {
+            let mutex = unsafe { CreateMutexW(None, false, w!("Local\\EA-TV-Player-SingleInstance")) }?;
+            if unsafe { windows::Win32::Foundation::GetLastError() } != ERROR_ALREADY_EXISTS {
+                // Дескриптор держим до конца процесса (ОС закроет его при выходе).
+                break mutex;
+            }
+            attempts += 1;
+            if attempts >= 20 {
+                println!("Экземпляр плеера уже запущен — выходим.");
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        // Дескриптор держим до конца процесса (ОС закроет его при выходе).
-        mutex
     };
+
+    // Уборка после обновления: exe старой версии (.old.exe) больше не нужен.
+    sync::cleanup_old_exe();
 
     // Логи: <каталог exe>/logs/player.log.YYYY-MM-DD + консоль.
     if let Ok(dir) = exe_dir() {

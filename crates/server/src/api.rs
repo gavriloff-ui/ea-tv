@@ -1011,6 +1011,8 @@ pub async fn player_state(
             sleep_time,
             days: days.max(0) as u8,
         }),
+        // Обновление плеера: сервер — хаб, плеер качает exe здесь же (в ЛВС).
+        update: crate::update::player_info(),
     }))
 }
 

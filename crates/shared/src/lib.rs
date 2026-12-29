@@ -154,6 +154,63 @@ pub struct PlayerStateResponse {
     /// Расписание сна/пробуждения (None — расписание не задано).
     #[serde(default)]
     pub schedule: Option<DeviceSchedule>,
+    /// Доступное обновление плеера (None — обновления нет или сервер ещё
+    /// не скачал бинарник). Плеер сам сравнивает `latest` со своей версией.
+    #[serde(default)]
+    pub update: Option<UpdateInfo>,
+}
+
+/// Информация об обновлении: плеер скачивает новый exe с сервера (хаб).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    /// Последняя известная серверу версия (например "0.7.1").
+    pub latest: String,
+    /// Путь (или URL) для скачивания нового exe плеера.
+    pub url: String,
+    /// Размер файла в байтах — для контроля загрузки (None — неизвестен).
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+/// Сравнение версий вида "major.minor.patch": true, если `a` строго новее `b`.
+/// Нечисловые части считаются равными нулю ("1.2" == "1.2.0").
+pub fn version_gt(a: &str, b: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim_start_matches('v')
+            .split('.')
+            .map(|p| p.split(['-', '+']).next().unwrap_or("0").parse().unwrap_or(0))
+            .collect()
+    };
+    let (pa, pb) = (parse(a), parse(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i).copied().unwrap_or(0), pb.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_gt;
+
+    #[test]
+    fn compares_numeric_parts() {
+        assert!(version_gt("0.7.1", "0.7.0"));
+        assert!(version_gt("0.10.0", "0.9.9"));
+        assert!(!version_gt("0.7.0", "0.7.0"));
+        assert!(!version_gt("0.6.9", "0.7.0"));
+        assert!(version_gt("1.0", "0.99.99"));
+    }
+
+    #[test]
+    fn handles_prefixes_and_junk() {
+        assert!(version_gt("v0.7.0", "0.6.0"));
+        assert!(version_gt("0.7.0-beta", "0.6.0"));
+        assert!(!version_gt("abc", "0.0.1"));
+        assert!(!version_gt("", "0.0.0"));
+    }
 }
 
 /// Результат выполнения команды (`POST /api/player/ack`).

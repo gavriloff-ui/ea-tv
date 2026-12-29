@@ -6,8 +6,10 @@
 mod api;
 mod db;
 mod media;
+mod update;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -70,6 +72,7 @@ async fn main() {
         });
 
     shared::logging::init("server", &data_dir);
+    update::init(&data_dir);
 
     let pool = db::open(&data_dir).await.expect("не удалось открыть базу данных");
     tracing::info!("база данных: {}", data_dir.display());
@@ -106,6 +109,12 @@ async fn main() {
         .route("/api/player/heartbeat", axum::routing::post(api::heartbeat))
         .route("/api/player/ack", axum::routing::post(api::ack_command))
         .route("/api/player/screenshot", axum::routing::post(api::upload_screenshot))
+        // Обновления: статус/проверка/самообновление сервера + раздача
+        // плеерного exe устройствам (сервер — хаб обновлений в ЛВС).
+        .route("/api/update/status", get(update::status_handler))
+        .route("/api/update/check", axum::routing::post(update::check_handler))
+        .route("/api/update/apply", axum::routing::post(update::apply_handler))
+        .route("/api/updates/player", get(update::player_file_handler))
         // Дашборд (статика из бинарника)
         .route("/style.css", get(asset))
         .route("/app.js", get(asset))
@@ -113,12 +122,29 @@ async fn main() {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
         .with_state(state);
 
-    let addr = "0.0.0.0:8080";
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("не удалось занять порт 8080 — сервер уже запущен?");
+    // Порт можно переопределить (тесты, несколько инстансов): EA_TV_ADDR=host:port.
+    let addr = std::env::var("EA_TV_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    // Повтор привязки порта: после самообновления новый процесс стартует,
+    // пока старый ещё держит порт — ждём освобождения (до ~15 секунд).
+    let listener = {
+        let mut attempts = 0u32;
+        loop {
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => break l,
+                Err(e) if attempts < 30 => {
+                    attempts += 1;
+                    tracing::warn!("порт {addr} занят ({e}) — повтор через 0.5 c");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => panic!("не удалось занять порт {addr}: {e}"),
+            }
+        }
+    };
 
     tracing::info!("EA-TV server запущен: http://{}", listener.local_addr().expect("адрес"));
+
+    // Фоновые проверки последнего релиза (GitHub) и кэш бинарников обновлений.
+    update::spawn_background();
 
     // ConnectInfo нужен хендлерам плеера (IP устройства в heartbeat/state).
     axum::serve(
