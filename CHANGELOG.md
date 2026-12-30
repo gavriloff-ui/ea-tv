@@ -5,6 +5,11 @@
 (`git push --tags`). Номер сборки (хэш коммита) панель показывает сама —
 сервер отдаёт его через `GET /api/version`.
 
+## v0.7.2 — 2026-12-30
+- Конвейер релизов через GitHub Actions: пуш тега v* → сборка на windows-latest (cargo test + cargo build --release), GitHub Release с ea-tv-server.exe, ea-tv-player.exe, SHA256SUMS.txt и заметками из записи CHANGELOG; проверка, что версия в Cargo.toml совпадает с тегом.
+- scripts/release.sh — локальная подготовка релиза: bump версии (Cargo.toml, Cargo.lock), запись в CHANGELOG, коммит, тег, push; сборку и публикацию делает CI.
+- scripts/release.ps1 остаётся резервным ручным путём (сборка на машине с Windows).
+
 ## v0.7.1 — 2026-12-30
 - Документация: принципы развёртывания и обновлений (`docs/deployment.md`) —
   сервер как служба Windows (WinSW, единый установочный скрипт, код ≠ данные);
