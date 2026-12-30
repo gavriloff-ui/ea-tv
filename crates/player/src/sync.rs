@@ -410,12 +410,12 @@ pub(crate) fn alive_age(cache: &Path) -> Option<u64> {
 /// Обновить метку жизни (рядом с exe, в каталоге кэша).
 pub fn touch_alive() {
     let _ = std::fs::create_dir_all(cache_dir());
-    write_alive(cache_dir());
+    write_alive(&cache_dir());
 }
 
 /// Возраст метки жизни в секундах; None — метка отсутствует/нечитаема.
 pub fn alive_age_secs() -> Option<u64> {
-    alive_age(cache_dir())
+    alive_age(&cache_dir())
 }
 
 /// Поток метки жизни: обновляет `alive` раз в 10 секунд. Отдельный поток —
