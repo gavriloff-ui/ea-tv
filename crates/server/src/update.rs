@@ -172,11 +172,21 @@ fn check_blocking(dir: &Path) -> Result<CachedRelease, String> {
     Ok(cached)
 }
 
+/// Счётчик уникальных имён временных файлов загрузки.
+static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Скачать файл по URL во временный .part и атомарно переименовать.
+///
+/// Имя .part уникально (pid + счётчик): параллельные проверки (фоновая при
+/// старте и ручной POST /api/update/check) не должны коллизировать одним
+/// временным файлом — иначе проигравший гонку не сможет сделать rename.
 fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
+    let seq = DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let part = path.with_file_name(format!(
-        "{}.part",
-        path.file_name().unwrap_or_default().to_string_lossy()
+        "{}.{}.{}.part",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        seq
     ));
     let result = (|| -> Result<(), String> {
         let resp = ureq::get(url)
