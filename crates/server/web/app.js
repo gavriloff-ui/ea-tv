@@ -1970,8 +1970,8 @@ $("#check-btn").addEventListener("click", async () => {
   }
 });
 
-// Кнопка «⬇ Скачать плеер»: сервер генерирует launcher (.cmd) со своим
-// адресом — скачать и запустить двойным кликом на чистом ТВ-ПК.
+// Кнопка «⬇ Скачать плеер»: сервер генерирует launcher (.ps1) со своим
+// адресом — скачать и запустить на чистом ТВ-ПК ПКМ → «Запустить с помощью PowerShell».
 $("#player-installer").addEventListener("click", () => {
   location.href = "/api/installer";
 });
