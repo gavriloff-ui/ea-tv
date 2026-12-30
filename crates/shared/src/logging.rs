@@ -28,12 +28,12 @@ pub fn init(app: &str, data_dir: &Path) {
     // Если каталог логов не создался — пишем только в консоль.
     let installed = if log_dir.is_dir() {
         let prefix = format!("{app}.log");
+        // Отдельный слой для файла. Дублировать в stderr нельзя: writer.and()
+        // печатает каждую строку в оба места, а консоль уже покрыт fmt::layer —
+        // строки лога выводились бы дважды.
         let file_layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
-            .with_writer(
-                tracing_appender::rolling::daily(&log_dir, prefix)
-                    .and(std::io::stderr), // на случай ошибки ротации — в stderr
-            );
+            .with_writer(tracing_appender::rolling::daily(&log_dir, prefix));
         tracing::subscriber::set_global_default(
             tracing_subscriber::registry()
                 .with(tracing_subscriber::fmt::layer())
