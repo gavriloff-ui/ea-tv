@@ -27,6 +27,11 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Таймаут скачивания бинарников.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Код выхода при самообновлении в служебном режиме: WinSW считает ненулевой
+/// выход процесса отказом и через `<onfailure action="restart">` поднимает
+/// службу заново — уже с новым exe.
+const EXIT_RESTART: i32 = 1001;
+
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Последняя ошибка проверки — для дашборда.
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -275,8 +280,11 @@ fn with_name(p: &Path, name: &str) -> PathBuf {
 ///
 /// Порядок: текущий exe откладывается в `.old.exe`, новый копируется на его
 /// место, пишется метка применённой версии, запускается новый процесс, старый
-/// выходит. Защита от цикла: версия применяется только один раз (метка
-/// `updates/applied`) — сломанный бинарник не зациклит перезапуски.
+/// выходит. В служебном режиме (`EA_TV_SERVICE=1`, ставит WinSW) процесс не
+/// спавним: выходим с ненулевым кодом, а служба поднимает нас заново уже с
+/// новым exe (`<onfailure action="restart">`). Защита от цикла: версия
+/// применяется только один раз (метка `updates/applied`) — сломанный бинарник
+/// не зациклит перезапуски.
 pub async fn apply_server() -> Result<(), String> {
     let dir = updates_dir().ok_or("каталог данных не инициализирован")?;
     let cache = read_cache().ok_or("нет данных о релизе — сначала проверьте обновления")?;
@@ -312,6 +320,23 @@ pub async fn apply_server() -> Result<(), String> {
         return Err(format!("не удалось скопировать новый exe: {e}"));
     }
     std::fs::write(&marker, &cache.version).map_err(|e| e.to_string())?;
+
+    if std::env::var_os("EA_TV_SERVICE").is_some() {
+        // Служебный режим (WinSW: <env name="EA_TV_SERVICE" value="1"/>):
+        // ненулевой выход WinSW трактует как отказ процесса и через
+        // <onfailure action="restart"> поднимает службу заново — уже с новым
+        // exe (~10 с). Без спавна потомка: никаких двойных процессов и удержания
+        // порта старым процессом.
+        tracing::info!(
+            "служебный режим: exe версии {} подменён — выход с кодом {EXIT_RESTART} для перезапуска службой",
+            cache.version
+        );
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            std::process::exit(EXIT_RESTART);
+        });
+        return Ok(());
+    }
 
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
