@@ -6,7 +6,8 @@
 //!   2. качает последний плеерный exe с сервера (`/api/updates/player`;
 //!      сервер — хаб обновлений в ЛВС, на GitHub плееры не ходят);
 //!   3. пишет `config.json` (`server`, `name`, сохраняет `device_id`);
-//!   4. регистрирует автозапуск (`--autostart` плеера, HKCU Run) и запускает
+//!   4. регистрирует автозапуск (`--autostart` плеера: задачи планировщика
+//!      Windows `EA-TV-Watchdog` и `EA-TV-Daily-Restart`, этап 14) и запускает
 //!      плеер — тот отправляет `name` в heartbeat, устройство появляется
 //!      на дашборде с этим именем.
 //!
@@ -149,7 +150,7 @@ try {
     $json = $cfg | ConvertTo-Json
     [IO.File]::WriteAllText($cfgPath, $json, (New-Object Text.UTF8Encoding($false)))
 
-    # Автозапуск (HKCU Run - регистрирует сам плеер) и запуск.
+    # Автозапуск (задачи планировщика Windows - регистрирует сам плеер) и запуск.
     # Вывод плеера перехватываем: при сбое покажем настоящую причину.
     $auto = & $exe --autostart 2>&1
     if ($LASTEXITCODE -ne 0) {

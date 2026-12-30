@@ -48,7 +48,7 @@ fn config_path() -> PathBuf {
         .join("config.json")
 }
 
-fn cache_dir() -> PathBuf {
+pub(crate) fn cache_dir() -> PathBuf {
     crate::exe_dir().unwrap_or_else(|_| PathBuf::from("."))
         .join("cache")
 }
@@ -390,6 +390,46 @@ fn poll_server(
         }
     }
     last_sig.clone()
+}
+
+// ---------- Метка жизни (этап 14) ----------
+
+/// Записать метку жизни `alive` (unix-секунды) в каталог кэша. Watchdog
+/// (задача EA-TV-Watchdog) следит за возрастом метки: протухла — плеер завис.
+fn write_alive(cache: &Path) {
+    let _ = std::fs::write(cache.join("alive"), unix_now().to_string());
+}
+
+/// Возраст метки жизни в секундах; None — файла нет или он не читается.
+pub(crate) fn alive_age(cache: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(cache.join("alive")).ok()?;
+    let ts: u64 = text.trim().parse().ok()?;
+    Some(unix_now().saturating_sub(ts))
+}
+
+/// Обновить метку жизни (рядом с exe, в каталоге кэша).
+pub fn touch_alive() {
+    let _ = std::fs::create_dir_all(cache_dir());
+    write_alive(cache_dir());
+}
+
+/// Возраст метки жизни в секундах; None — метка отсутствует/нечитаема.
+pub fn alive_age_secs() -> Option<u64> {
+    alive_age(cache_dir())
+}
+
+/// Поток метки жизни: обновляет `alive` раз в 10 секунд. Отдельный поток —
+/// зависание потока синхронизации (сеть) не должно влиять на метку. После
+/// пробуждения из S3 поток продолжается с того же места и обновляет метку в
+/// течение 10 секунд.
+pub fn spawn_alive_heartbeat() {
+    std::thread::Builder::new()
+        .name("alive".into())
+        .spawn(|| loop {
+            touch_alive();
+            std::thread::sleep(Duration::from_secs(10));
+        })
+        .ok();
 }
 
 // ---------- Автообновление плеера (v0.7.0) ----------
@@ -858,6 +898,23 @@ mod tests {
         std::fs::write(dir.join("7.mp4"), vec![0u8; 42]).unwrap();
         let p = super::ensure_cached("http://127.0.0.1:1", 7, &dir, 42).unwrap();
         assert_eq!(p, dir.join("7.mp4"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Этап 14: метка жизни — запись/чтение возраста, отсутствие и мусор
+    /// трактуются как «метки нет» (watchdog решит, что плеер завис).
+    #[test]
+    fn alive_marker_roundtrip_and_garbage() {
+        let dir = temp_dir("alive");
+        // Метки нет — None.
+        assert!(super::alive_age(&dir).is_none());
+        // Свежая метка — возраст около нуля.
+        super::write_alive(&dir);
+        let age = super::alive_age(&dir).expect("метка записана");
+        assert!(age < 5, "неожиданный возраст метки: {age}");
+        // Мусор в метке — как если бы её не было.
+        std::fs::write(dir.join("alive"), "не число".as_bytes()).unwrap();
+        assert!(super::alive_age(&dir).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

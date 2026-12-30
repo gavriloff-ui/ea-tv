@@ -5,8 +5,10 @@
 //!   ea-tv-player.exe                                — сервер и очередь из config.json
 //!   ea-tv-player.exe [путь_к_mp4]                   — локальный режим (или серверный, см. config.json)
 //!   ea-tv-player.exe --server http://ip:8080        — синхронизация с сервером
-//!   ea-tv-player.exe --autostart [--server URL]     — зарегистрировать автозапуск (HKCU Run)
-//!   ea-tv-player.exe --no-autostart                 — убрать автозапуск
+//!   ea-tv-player.exe --autostart                     — зарегистрировать автозапуск
+//!   ea-tv-player.exe --no-autostart                 — убрать автозапуск (задачи планировщика)
+//!   ea-tv-player.exe --watchdog                     — внутренний: проверка watchdog'а (задача EA-TV-Watchdog)
+//!   ea-tv-player.exe --restart                      — внутренний: плановый перезапуск (задача EA-TV-Daily-Restart)
 //!
 //! config.json рядом с exe: {"server": "http://...", "video": "C:\\ads\\ad.mp4"}
 //! device_id генерируется при первом запуске и дописывается в config.json.
@@ -16,12 +18,20 @@
 //! Второй экземпляр плеера не запускается (именованный мьютекс) — это защита
 //! от дублирования при пробуждении по задаче планировщика.
 //!
+//! Watchdog (этап 14): плеер пишет метку жизни `cache/alive` раз в 10 секунд;
+//! задача «EA-TV-Watchdog» (при входе + каждую минуту) поднимает плеер, если
+//! он умер, или убивает и перезапускает зависший; «EA-TV-Daily-Restart»
+//! ежедневно в 04:00 планово перезапускает плеер. Автозапуск — задачами
+//! планировщика, Run-ключ HKCU отменён (старые установки мигрируют сами).
+//!
 //! Выход из киоска: Alt+F4 или Esc.
 
+// Релизная сборка — GUI-подсистема: иначе при каждом запуске (в том числе
+// watchdog'ом раз в минуту) на ТВ мелькает консольное окно. В отладочной
+// сборке консоль остаётся для удобства разработки.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -34,9 +44,7 @@ use shared::PlayerCommand;
 
 mod screenshot;
 mod sync;
-
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "EA-TV";
+mod watchdog;
 
 /// События потока синхронизации в цикл окон.
 #[derive(Debug, Clone)]
@@ -232,15 +240,26 @@ fn main() -> anyhow::Result<()> {
 
     match args.first().map(String::as_str) {
         Some("--autostart") => {
-            install_autostart()?;
-            println!("Автозапуск включён: {RUN_KEY}\\{RUN_VALUE}");
+            watchdog::install()?;
+            println!(
+                "Автозапуск включён: задачи {} и {} в планировщике Windows (legacy Run-ключ удалён)",
+                watchdog::WATCHDOG_TASK,
+                watchdog::DAILY_RESTART_TASK
+            );
             return Ok(());
         }
         Some("--no-autostart") => {
-            remove_autostart()?;
-            println!("Автозапуск удалён");
+            watchdog::uninstall()?;
+            println!(
+                "Автозапуск удалён: задачи {} и {} сняты",
+                watchdog::WATCHDOG_TASK,
+                watchdog::DAILY_RESTART_TASK
+            );
             return Ok(());
         }
+        // Внутренние режимы — вызываются задачами планировщика, см. watchdog.
+        Some("--watchdog") => return watchdog::tick(),
+        Some("--restart") => return watchdog::restart(),
         _ => {}
     }
 
@@ -272,6 +291,11 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Метка жизни (этап 14): первая отметка сразу, далее раз в 10 секунд из
+    // отдельного потока — по ней watchdog распознаёт зависший плеер.
+    sync::touch_alive();
+    sync::spawn_alive_heartbeat();
+
     // Уборка после обновления: exe старой версии (.old.exe) больше не нужен —
     // но только если обновление уже подтверждено (этап 11: свежая метка
     // попытки означает, что бэкап ещё служит страховкой отката).
@@ -281,6 +305,10 @@ fn main() -> anyhow::Result<()> {
     if let Ok(dir) = exe_dir() {
         shared::logging::init("player", &dir);
     }
+    // Миграция с legacy-автозапуска (Run-ключ) на задачи watchdog (этап 14):
+    // действует только если legacy-ключ ещё есть — однократно для установок
+    // до этапа 14.
+    watchdog::migrate_legacy();
     // Аргументы переопределяют config.json; если что-то задано — сохраняем,
     // чтобы автозапуск после перезагрузки работал без аргументов.
     let mut changed = false;
@@ -354,68 +382,6 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 pub(crate) fn exe_dir() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()?.parent().unwrap().to_path_buf())
-}
-
-/// Командная строка для автозапуска: exe + аргументы из config.json
-/// (--server и/или видео), если они заданы.
-fn autostart_command() -> anyhow::Result<String> {
-    let exe = std::env::current_exe()?;
-    let cfg = sync::load_config();
-    let mut parts = format!("\"{}\"", exe.display());
-    if let Some(server) = &cfg.server {
-        parts.push_str(&format!(" --server \"{server}\""));
-    }
-    if let Some(video) = &cfg.video {
-        parts.push_str(&format!(" \"{}\"", video.display()));
-    }
-    Ok(parts)
-}
-
-fn install_autostart() -> anyhow::Result<()> {
-    let command = autostart_command()?;
-    // Запись в реестр напрямую (HKCU\...\Run), без subprocess `reg add`:
-    // значение содержит кавычки (путь к exe и --server URL), а reg.exe
-    // разбирает командную строку нестандартно — Rust экранирует кавычки
-    // обратным слэшем, и reg add либо падал, либо писал испорченное значение.
-    #[cfg(windows)]
-    {
-        use windows::core::w;
-        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegSetKeyValueW};
-        // REG_SZ: UTF-16 с завершающим нулём. Подключ — в литералах: макрос
-        // w! принимает только строковые литералы.
-        let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-                w!("EA-TV"),
-                1, // REG_SZ
-                Some(wide.as_ptr().cast()),
-                (wide.len() * std::mem::size_of::<u16>()) as u32,
-            )
-        };
-        anyhow::ensure!(
-            rc.is_ok(),
-            "не удалось записать автозапуск в реестр (код 0x{:X})",
-            rc.0
-        );
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = command;
-        anyhow::bail!("автозапуск поддерживается только на Windows");
-    }
-    Ok(())
-}
-
-fn remove_autostart() -> anyhow::Result<()> {
-    let status = Command::new("reg")
-        .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
-        .creation_flags(0x0800_0000)
-        .status()?;
-    // 1 = значение уже отсутствовало — это не ошибка.
-    anyhow::ensure!(status.success() || status.code() == Some(1), "reg delete завершился с ошибкой");
-    Ok(())
 }
 
 /// HTML-страница плеера: чёрный фон, очередь видео на весь экран, автолистание.
