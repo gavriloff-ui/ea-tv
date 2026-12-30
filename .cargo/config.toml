@@ -1,0 +1,11 @@
+# Статический MSVC CRT для Windows-сборок: бинарники не зависят от
+# Microsoft Visual C++ Redistributable (VCRUNTIME140.dll / VCRUNTIME140_1.dll).
+# На чистом ТВ-ПК без Redistributable плеер не запускался вообще:
+# 0xC0000135 (STATUS_DLL_NOT_FOUND) ещё до входа в main (инцидент v0.9.1).
+# Флаг задан для конкретной тройки цели — сборки под Linux/macOS не затрагивает.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

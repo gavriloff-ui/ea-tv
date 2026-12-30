@@ -85,6 +85,11 @@ fn host_fallback(headers: &HeaderMap) -> Option<String> {
 /// вывода в файлы: плеер с v0.9.0 — GUI-приложение, а вызов GUI-процесса через
 /// `&` НЕ ждёт его завершения (регрессия v0.9.0: `$LASTEXITCODE` оставался
 /// незаданным, и установка всегда «падала» на регистрации автозапуска).
+///
+/// Диагностика (v0.9.2): проверка наличия WebView2 Runtime по реестру
+/// (предупреждение — установка продолжается, плеер поднимет watchdog) и
+/// подсказка для кода выхода 0xC0000135 (STATUS_DLL_NOT_FOUND: на ПК нет
+/// VC++ Redistributable; плеер v0.9.2+ собран с встроенным CRT).
 const PS1_TEMPLATE: &str = r#"# ============================================================
 #  EA-TV - клиентский установщик плеера (сгенерирован сервером).
 #  Сервер: __SERVER__
@@ -99,6 +104,28 @@ try {
     Write-Host '=== EA-TV: установка клиентского плеера ==='
     Write-Host "Сервер: $Server"
     Write-Host ''
+
+    # WebView2 Runtime нужен плееру для отрисовки интерфейса; на чистом
+    # Windows (особенно Server) его может не быть. Проверка по реестру -
+    # права администратора не нужны. Если нет - предупреждаем, но установку
+    # продолжаем: задача watchdog поднимет плеер сама, как только Runtime
+    # появится (раз в минуту).
+    $wv2Guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $wv2 = @('HKLM:\SOFTWARE\WOW6432Node', 'HKLM:\SOFTWARE') |
+        ForEach-Object { "$_\Microsoft\EdgeUpdate\Clients\$wv2Guid" } |
+        Where-Object { Test-Path $_ } |
+        Get-ItemProperty -ErrorAction SilentlyContinue |
+        Where-Object { $_.pv } |
+        Select-Object -First 1
+    if (-not $wv2) {
+        Write-Host ''
+        Write-Host 'ВНИМАНИЕ: не найден Microsoft Edge WebView2 Runtime - он нужен' -ForegroundColor Yellow
+        Write-Host 'плееру для отображения интерфейса. Установите его (нужны интернет' -ForegroundColor Yellow
+        Write-Host 'и права администратора):' -ForegroundColor Yellow
+        Write-Host 'https://developer.microsoft.com/ru-ru/microsoft-edge/webview2/' -ForegroundColor Yellow
+        Write-Host '(кнопка Evergreen Bootstrapper). Установка продолжается: после' -ForegroundColor Yellow
+        Write-Host 'установки Runtime плеер запустится сам, в течение минуты.' -ForegroundColor Yellow
+    }
 
     $defaultName = [Environment]::MachineName
     $name = (Read-Host "Имя устройства [$defaultName]").Trim()
@@ -162,8 +189,15 @@ try {
     $detail = ((Get-Content -Raw -Path $outF, $errF -ErrorAction SilentlyContinue) -join '').Trim()
     Remove-Item $outF, $errF -ErrorAction SilentlyContinue
     if ($p.ExitCode -ne 0) {
-        if ($detail) { throw "Не удалось зарегистрировать автозапуск: $detail" }
-        throw "Не удалось зарегистрировать автозапуск (код выхода $($p.ExitCode), вывод пуст)"
+        $hint = ''
+        if ($p.ExitCode -eq -1073741515) {
+            # 0xC0000135 (STATUS_DLL_NOT_FOUND): плеер не смог стартовать.
+            # С v0.9.2 CRT встроен в exe - на старых плеерах не хватало
+            # VCRUNTIME140.dll (нет VC++ Redistributable на ПК).
+            $hint = ' (0xC0000135: не найдена DLL - на ПК нет Microsoft Visual C++ Redistributable; плеер v0.9.2+ не зависит от него - повторите установку после обновления сервера)'
+        }
+        if ($detail) { throw "Не удалось зарегистрировать автозапуск$hint : $detail" }
+        throw "Не удалось зарегистрировать автозапуск$hint (код выхода $($p.ExitCode), вывод пуст)"
     }
     Start-Process -FilePath $exe
 
@@ -210,6 +244,10 @@ mod tests {
         // ждёт - регрессия v0.9.0).
         assert!(text.contains("-Wait -PassThru"));
         assert!(text.contains("--autostart"));
+        // Диагностика v0.9.2: проверка WebView2 Runtime по реестру (GUID
+        // Evergreen Runtime) и подсказка для 0xC0000135 (STATUS_DLL_NOT_FOUND).
+        assert!(text.contains("F3017226-FE2A-4295-8BDF-00C3A9A7E4C5"));
+        assert!(text.contains("-1073741515"));
         // Без принудительных кодовых страниц консоли: вывод через Write-Host
         // (Unicode) отображается корректно без chcp.
         assert!(!text.contains("chcp"));
