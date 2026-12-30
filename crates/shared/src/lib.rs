@@ -106,6 +106,11 @@ pub struct PlaylistItem {
     pub playlist_id: i64,
     pub media_id: i64,
     pub position: i32,
+    /// Размер файла ролика в байтах — плеер сверяет по нему кэш (этап 13).
+    /// 0 — неизвестен: старый сервер поле не передаёт (обратная
+    /// совместимость через `serde(default)`), такой размер не проверяется.
+    #[serde(default)]
+    pub size: i64,
 }
 
 /// Команда плееру с сервера.
@@ -219,6 +224,18 @@ mod tests {
         let new = r#"{"device_id":"abc","status":"idle","current_media":null,"error":null,"name":"ТВ-зал"}"#;
         let hb: super::Heartbeat = serde_json::from_str(new).expect("новый heartbeat");
         assert_eq!(hb.name.as_deref(), Some("ТВ-зал"));
+    }
+
+    #[test]
+    fn playlist_item_size_backward_compatible() {
+        // Старый сервер (без поля size) — десериализуется как 0.
+        let old = r#"{"id":1,"playlist_id":2,"media_id":3,"position":0}"#;
+        let it: super::PlaylistItem = serde_json::from_str(old).expect("старый элемент");
+        assert_eq!(it.size, 0);
+        // Новый сервер — размер приходит.
+        let new = r#"{"id":1,"playlist_id":2,"media_id":3,"position":0,"size":4096}"#;
+        let it: super::PlaylistItem = serde_json::from_str(new).expect("новый элемент");
+        assert_eq!(it.size, 4096);
     }
 
     #[test]

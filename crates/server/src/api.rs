@@ -481,11 +481,13 @@ struct ItemRow {
     playlist_id: i64,
     media_id: i64,
     position: i32,
+    /// Размер файла ролика из media.size (этап 13) — плеер сверяет кэш.
+    size: i64,
 }
 
 impl From<ItemRow> for PlaylistItem {
     fn from(r: ItemRow) -> Self {
-        Self { id: r.id, playlist_id: r.playlist_id, media_id: r.media_id, position: r.position }
+        Self { id: r.id, playlist_id: r.playlist_id, media_id: r.media_id, position: r.position, size: r.size }
     }
 }
 
@@ -692,9 +694,11 @@ async fn fetch_playlist(pool: &SqlitePool, id: i64) -> Result<Playlist, ApiError
 }
 
 async fn fetch_items(pool: &SqlitePool, playlist_id: i64) -> Result<Vec<PlaylistItem>, ApiError> {
+    // JOIN с media: размер файла нужен плееру для сверки кэша (этап 13).
     let rows = sqlx::query_as::<_, ItemRow>(
-        "SELECT id, playlist_id, media_id, position FROM playlist_items
-         WHERE playlist_id = ? ORDER BY position",
+        "SELECT pi.id, pi.playlist_id, pi.media_id, pi.position, m.size
+         FROM playlist_items pi JOIN media m ON m.id = pi.media_id
+         WHERE pi.playlist_id = ? ORDER BY pi.position",
     )
     .bind(playlist_id)
     .fetch_all(pool)
@@ -1193,4 +1197,63 @@ pub async fn get_screenshot(
         .header("Cache-Control", "no-store")
         .body(axum::body::Body::from(bytes))
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "ошибка").into_response()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fetch_items;
+    use crate::db;
+
+    /// Этап 13: fetch_items отдаёт размер ролика из media.size —
+    /// плеер сверяет по нему кэш.
+    #[tokio::test]
+    async fn fetch_items_includes_media_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "ea-tv-api-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let pool = db::open(&dir).await.expect("открыть базу");
+        let (m1,): (i64,) = sqlx::query_as(
+            "INSERT INTO media (filename, stored_name, size, uploaded_at)
+             VALUES ('a.mp4', 'a', 111, '2026-01-01T00:00:00Z') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("ролик 1");
+        let (m2,): (i64,) = sqlx::query_as(
+            "INSERT INTO media (filename, stored_name, size, uploaded_at)
+             VALUES ('b.mp4', 'b', 222, '2026-01-01T00:00:00Z') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("ролик 2");
+        let (pl,): (i64,) =
+            sqlx::query_as("INSERT INTO playlists (name) VALUES ('тест') RETURNING id")
+                .fetch_one(&pool)
+                .await
+                .expect("плейлист");
+        sqlx::query("INSERT INTO playlist_items (playlist_id, media_id, position) VALUES (?, ?, 0)")
+            .bind(pl)
+            .bind(m1)
+            .execute(&pool)
+            .await
+            .expect("элемент 1");
+        sqlx::query("INSERT INTO playlist_items (playlist_id, media_id, position) VALUES (?, ?, 1)")
+            .bind(pl)
+            .bind(m2)
+            .execute(&pool)
+            .await
+            .expect("элемент 2");
+
+        let items = fetch_items(&pool, pl).await.expect("fetch_items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].media_id, m1);
+        assert_eq!(items[0].size, 111);
+        assert_eq!(items[1].media_id, m2);
+        assert_eq!(items[1].size, 222);
+
+        drop(pool);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

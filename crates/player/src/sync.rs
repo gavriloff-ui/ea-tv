@@ -322,7 +322,7 @@ fn poll_server(
                     let mut paths = Vec::new();
                     let mut dl_error: Option<String> = None;
                     for item in &detail.items {
-                        match ensure_cached(server, item.media_id, &cache) {
+                        match ensure_cached(server, item.media_id, &cache, item.size) {
                             Ok(p) => paths.push(p),
                             Err(e) => {
                                 tracing::warn!("не удалось скачать ролик {}: {e}", item.media_id);
@@ -332,6 +332,11 @@ fn poll_server(
                             }
                         }
                     }
+                    // Этап 13: плейлист загружен успешно — убираем из кэша
+                    // файлы роликов, удалённых из библиотеки (сироты).
+                    let ids: std::collections::HashSet<i64> =
+                        detail.items.iter().map(|i| i.media_id).collect();
+                    cleanup_orphans(&cache, &ids);
                     // Ошибки загрузки показываем в дашборде через heartbeat.
                     hb_error = dl_error;
                     Some(paths)
@@ -634,13 +639,35 @@ fn send_heartbeat(
     Ok(())
 }
 
-/// Ролик в кэше: `<cache>/<media_id>.mp4`. Если есть — отдаём как есть,
-/// иначе качаем целиком во временный .part и переименовываем (атомарность).
-fn ensure_cached(server: &str, media_id: i64, cache: &Path) -> anyhow::Result<PathBuf> {
+/// Ролик в кэше: `<cache>/<media_id>.mp4`. Если есть и размер совпадает с
+/// ожидаемым — отдаём как есть; размер не совпал (ролик заменили на
+/// сервере) — перекачиваем. Иначе качаем целиком во временный .part и
+/// переименовываем (атомарность).
+///
+/// Этап 13: `expected_size` — размер из плейлиста (media.size), 0 — неизвестен
+/// (старый сервер). При загрузке объём дополнительно сверяется с
+/// Content-Length сервера; не совпал — файл не сохраняется.
+fn ensure_cached(
+    server: &str,
+    media_id: i64,
+    cache: &Path,
+    expected_size: i64,
+) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(cache)?;
     let path = cache.join(format!("{media_id}.mp4"));
     if path.is_file() {
-        return Ok(path);
+        // Этап 13: сверка кэша по размеру — устаревший/битый файл
+        // перекачается сам (раньше кэш проверялся только по факту наличия).
+        // Старый файл НЕ удаляем заранее: новый качается в .part и
+        // атомарно заменяет его в конце — если загрузка упадёт, кэш
+        // останется прежним.
+        let actual = std::fs::metadata(&path)?.len();
+        if expected_size <= 0 || actual == expected_size as u64 {
+            return Ok(path);
+        }
+        tracing::info!(
+            "кэш {media_id}.mp4: размер {actual} != {expected_size} — перекачиваю"
+        );
     }
     // Диск кончился — не начинаем загрузку, оставляем место под работающий кэш.
     if let Some(free) = disk_space::DiskSpace::new(cache).ok().map(|d| d.available) {
@@ -656,12 +683,27 @@ fn ensure_cached(server: &str, media_id: i64, cache: &Path) -> anyhow::Result<Pa
     let resp = ureq::get(&url)
         .timeout(Duration::from_secs(300))
         .call()?;
+    // Ожидаемый объём: из плейлиста, иначе из Content-Length сервера.
+    let expect = if expected_size > 0 {
+        Some(expected_size as u64)
+    } else {
+        resp.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+    };
     let part = cache.join(format!("{media_id}.mp4.part"));
     let result = (|| -> anyhow::Result<()> {
         let mut file = std::fs::File::create(&part)?;
-        std::io::copy(&mut resp.into_reader(), &mut file)?;
+        let copied = std::io::copy(&mut resp.into_reader(), &mut file)?;
         use std::io::Write;
         file.flush()?;
+        drop(file);
+        if let Some(expect) = expect {
+            if copied != expect {
+                anyhow::bail!("размер не совпал: скачано {copied} байт, ожидалось {expect}");
+            }
+        }
         std::fs::rename(&part, &path)?;
         Ok(())
     })();
@@ -670,6 +712,38 @@ fn ensure_cached(server: &str, media_id: i64, cache: &Path) -> anyhow::Result<Pa
     }
     result?;
     Ok(path)
+}
+
+/// Этап 13: удалить из кэша файлы роликов, которых нет в текущем плейлисте
+/// (сироты — удалённые из библиотеки). Вызывается только после успешной
+/// загрузки полного плейлиста; при недоступности сервера кэш не трогаем.
+///
+/// Рассматриваются только файлы вида `<число>.mp4`; служебные файлы
+/// (`queue.json`, `alive`, `update-attempt.json`) и `.part` не удаляются —
+/// они под этот шаблон не подходят.
+fn cleanup_orphans(cache: &Path, playlist_ids: &std::collections::HashSet<i64>) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".mp4") else {
+            continue;
+        };
+        let Ok(id) = stem.parse::<i64>() else {
+            continue;
+        };
+        if playlist_ids.contains(&id) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => tracing::info!("кэш: удалён сирота {name} (нет в плейлисте)"),
+            Err(e) => tracing::warn!("кэш: не удалось удалить сироту {name}: {e}"),
+        }
+    }
 }
 
 /// Оффлайн-очередь из cache/queue.json: только те файлы, что уже скачаны.
@@ -731,5 +805,61 @@ pub fn save_queue(ids: &[i64]) {
     if let Ok(json) = serde_json::to_string(ids) {
         let _ = std::fs::create_dir_all(cache_dir());
         let _ = std::fs::write(cache_dir().join("queue.json"), json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ea-tv-sync-test-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Этап 13: очистка сирот удаляет только `<id>.mp4`, которых нет в
+    /// плейлисте; служебные файлы и .part не трогаются.
+    #[test]
+    fn cleanup_orphans_removes_only_missing_media() {
+        let dir = temp_dir("orphans");
+        // В плейлисте: 1 и 3; сирота: 2.
+        for name in ["1.mp4", "2.mp4", "3.mp4"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        // Служебные файлы и недокачанный хвост должны остаться.
+        std::fs::write(dir.join("queue.json"), b"[]").unwrap();
+        std::fs::write(dir.join("alive"), b"123").unwrap();
+        std::fs::write(dir.join("update-attempt.json"), b"{}").unwrap();
+        std::fs::write(dir.join("2.mp4.part"), b"y").unwrap();
+        std::fs::write(dir.join("not-a-number.mp4"), b"z").unwrap();
+
+        let ids: std::collections::HashSet<i64> = [1i64, 3].into_iter().collect();
+        super::cleanup_orphans(&dir, &ids);
+
+        assert!(dir.join("1.mp4").is_file());
+        assert!(!dir.join("2.mp4").exists(), "сирота должна быть удалена");
+        assert!(dir.join("3.mp4").is_file());
+        assert!(dir.join("queue.json").is_file());
+        assert!(dir.join("alive").is_file());
+        assert!(dir.join("update-attempt.json").is_file());
+        assert!(dir.join("2.mp4.part").is_file());
+        assert!(dir.join("not-a-number.mp4").is_file());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Этап 13: попадание в кэш — файл есть и размер совпал → отдаётся
+    /// как есть, без загрузки (сервер в тесте намеренно несуществующий).
+    #[test]
+    fn ensure_cached_returns_existing_file_with_matching_size() {
+        let dir = temp_dir("cache-hit");
+        std::fs::write(dir.join("7.mp4"), vec![0u8; 42]).unwrap();
+        let p = super::ensure_cached("http://127.0.0.1:1", 7, &dir, 42).unwrap();
+        assert_eq!(p, dir.join("7.mp4"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
