@@ -5,6 +5,11 @@
 (`git push --tags`). Номер сборки (хэш коммита) панель показывает сама —
 сервер отдаёт его через `GET /api/version`.
 
+## v0.7.3 — 2026-12-30
+- Исправление: гонка временных файлов *.part при параллельных проверках обновлений — фоновая проверка при старте и POST /api/update/check больше не коллизируют одним файлом (ранее проигравший гонку получал ложную ошибку 'No such file or directory').
+- Исправление: строки лога больше не дублируются — файловый слой писал в файл и stderr через writer.and().
+- CI: actions/checkout v4 → v5 (предупреждение Node.js 20 deprecated).
+
 ## v0.7.2 — 2026-12-30
 - Конвейер релизов через GitHub Actions: пуш тега v* → сборка на windows-latest (cargo test + cargo build --release), GitHub Release с ea-tv-server.exe, ea-tv-player.exe, SHA256SUMS.txt и заметками из записи CHANGELOG; проверка, что версия в Cargo.toml совпадает с тегом.
 - scripts/release.sh — локальная подготовка релиза: bump версии (Cargo.toml, Cargo.lock), запись в CHANGELOG, коммит, тег, push; сборку и публикацию делает CI.
