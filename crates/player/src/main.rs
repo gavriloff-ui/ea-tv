@@ -373,11 +373,38 @@ fn autostart_command() -> anyhow::Result<String> {
 
 fn install_autostart() -> anyhow::Result<()> {
     let command = autostart_command()?;
-    let status = Command::new("reg")
-        .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &command, "/f"])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .status()?;
-    anyhow::ensure!(status.success(), "reg add завершился с ошибкой");
+    // Запись в реестр напрямую (HKCU\...\Run), без subprocess `reg add`:
+    // значение содержит кавычки (путь к exe и --server URL), а reg.exe
+    // разбирает командную строку нестандартно — Rust экранирует кавычки
+    // обратным слэшем, и reg add либо падал, либо писал испорченное значение.
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegSetKeyValueW};
+        // REG_SZ: UTF-16 с завершающим нулём. Подключ — в литералах: макрос
+        // w! принимает только строковые литералы.
+        let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                w!("EA-TV"),
+                1, // REG_SZ
+                Some(wide.as_ptr().cast()),
+                (wide.len() * std::mem::size_of::<u16>()) as u32,
+            )
+        };
+        anyhow::ensure!(
+            rc.is_ok(),
+            "не удалось записать автозапуск в реестр (код 0x{:X})",
+            rc.0
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+        anyhow::bail!("автозапуск поддерживается только на Windows");
+    }
     Ok(())
 }
 
