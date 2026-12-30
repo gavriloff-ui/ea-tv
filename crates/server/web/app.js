@@ -1915,6 +1915,33 @@ $("#update-btn").addEventListener("click", async () => {
   }
 });
 
+// Кнопка «⟳ Проверить»: принудительная проверка последнего релиза —
+// не ждать фоновый цикл (раз в 30 минут).
+$("#check-btn").addEventListener("click", async () => {
+  const btn = $("#check-btn");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = "⟳ Проверка…";
+  try {
+    const r = await api("/api/update/check", { method: "POST" });
+    // Статус берём из только что закешированного результата.
+    await refreshUpdate();
+    const s = updateStatus;
+    if (s && s.update_available) {
+      toast(`Доступна версия v${s.latest} — нажмите «⬆» для обновления.`);
+    } else {
+      const cur = (r && r.version) || (s && s.version) || "?";
+      toast(`Установлена последняя версия v${cur}.`);
+    }
+  } catch (e) {
+    toast("Проверка не удалась: " + e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+});
+
 refreshUpdate();
 
 // Первый рендер активной вкладки + периодическое обновление раз в 3 секунды.
