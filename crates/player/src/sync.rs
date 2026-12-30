@@ -38,6 +38,9 @@ pub struct Config {
     pub video: Option<PathBuf>,
     /// Постоянный идентификатор этого плеера (генерируется при первом запуске).
     pub device_id: Option<String>,
+    /// Имя устройства на дашборде (задаёт установщик плеера; по умолчанию — hostname).
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn config_path() -> PathBuf {
@@ -357,7 +360,14 @@ fn poll_server(
                 }
             }
 
-            let _ = send_heartbeat(server, &device_id, status, hb_error, start.elapsed().as_secs());
+            let _ = send_heartbeat(
+                server,
+                &device_id,
+                status,
+                hb_error,
+                start.elapsed().as_secs(),
+                cfg.name.as_deref(),
+            );
         }
         Err(e) => {
             tracing::warn!("сервер недоступен ({e}) — играю из кэша");
@@ -391,8 +401,38 @@ fn attempt_path() -> PathBuf {
     cache_dir().join("update-attempt.json")
 }
 
+/// Сколько держать `.old.exe` после обновления (страховка отката): пока
+/// метка попытки свежее этого возраста, бэкап не удаляем — новый exe ещё
+/// не доказал, что жив.
+const BACKUP_KEEP_SECS: u64 = 120;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Идёт ли подтверждение только что применённого обновления: метка попытки
+/// указывает на текущую версию и свежее BACKUP_KEEP_SECS.
+fn backup_pending_confirm() -> bool {
+    let Ok(text) = std::fs::read_to_string(attempt_path()) else {
+        return false;
+    };
+    let Ok(a) = serde_json::from_str::<UpdateAttempt>(&text) else {
+        return false;
+    };
+    a.version == env!("CARGO_PKG_VERSION") && unix_now().saturating_sub(a.at) < BACKUP_KEEP_SECS
+}
+
 /// Удалить exe прошлого обновления (`.old.exe`) — лучший усилиями.
+///
+/// Этап 11: бэкап НЕ удаляется, пока идёт подтверждение обновления
+/// (см. `backup_pending_confirm`) — .old.exe служит страховкой отката.
 pub fn cleanup_old_exe() {
+    if backup_pending_confirm() {
+        return;
+    }
     let Some(dir) = crate::exe_dir().ok() else { return };
     let old = dir.join("ea-tv-player.old.exe");
     if old.is_file() {
@@ -401,6 +441,26 @@ pub fn cleanup_old_exe() {
             Err(e) => tracing::warn!("не удалось удалить старый exe: {e}"),
         }
     }
+}
+
+/// Подтверждение обновления (этап 11): если метка попытки указывает на
+/// текущую версию и ей больше BACKUP_KEEP_SECS (новый exe стабильно живёт) —
+/// снимаем метку; тогда `cleanup_old_exe` удалит и .old.exe.
+fn confirm_update() {
+    let Ok(text) = std::fs::read_to_string(attempt_path()) else {
+        return;
+    };
+    let Ok(a) = serde_json::from_str::<UpdateAttempt>(&text) else {
+        return;
+    };
+    if a.version != env!("CARGO_PKG_VERSION") {
+        return;
+    }
+    if unix_now().saturating_sub(a.at) < BACKUP_KEEP_SECS {
+        return;
+    }
+    let _ = std::fs::remove_file(attempt_path());
+    tracing::info!("обновление до v{} подтверждено — метка снята", a.version);
 }
 
 /// Автообновление: сервер предложил версию новее текущей — скачиваем новый
@@ -412,14 +472,21 @@ pub fn cleanup_old_exe() {
 fn maybe_update(proxy: &EventLoopProxy<SyncEvent>, server: &str, info: Option<&UpdateInfo>) {
     let _ = proxy; // перезапуск через новый процесс, событие не нужно
     let Some(info) = info else {
+        confirm_update();
         cleanup_old_exe();
         return;
     };
     let current = env!("CARGO_PKG_VERSION");
     if !version_gt(&info.latest, current) {
+        confirm_update();
         cleanup_old_exe();
         return;
     }
+
+    // Подтверждение предыдущего обновления (этап 11): текущая версия — та,
+    // на которую мы обновлялись, и ей уже больше BACKUP_KEEP_SECS — метка
+    // больше не нужна (и .old.exe будет удалён cleanup_old_exe).
+    confirm_update();
 
     // Попытка для этой версии была недавно — не повторяем (защита от цикла).
     let now = std::time::SystemTime::now()
@@ -491,14 +558,42 @@ fn maybe_update(proxy: &EventLoopProxy<SyncEvent>, server: &str, info: Option<&U
             return Err(e.into());
         }
 
-        // 4. Запускаем новый процесс (от detached, без окна) и выходим.
+        // 4. Запускаем новый процесс (без окна) и коротко проверяем живучесть:
+        //    сломанный бинарник обычно падает сразу (отсутствует DLL, паника
+        //    на старте). Не выжил — этап 11: откатываем .old.exe на место и
+        //    запускаем его. Метка попытки записана ДО подмены — повтор той же
+        //    версии не раньше чем через 24 ч, цикл откатов невозможен.
         #[cfg(windows)]
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new(&exe);
         cmd.current_dir(&dir);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+
+        // Окно проверки короткое (~2 с): новый процесс ждёт освобождения
+        // мьютекса единственного экземпляра, который держим мы, — долгое
+        // ожидание привело бы к ложному откату живого обновления.
+        std::thread::sleep(Duration::from_secs(2));
+        if let Some(status) = child.try_wait().ok().flatten() {
+            tracing::error!(
+                "новый exe плеера завершился сразу ({status}) — откат на предыдущую версию"
+            );
+            if old_path.is_file() && std::fs::rename(&old_path, &exe).is_ok() {
+                let mut back = std::process::Command::new(&exe);
+                back.current_dir(&dir);
+                #[cfg(windows)]
+                back.creation_flags(0x0800_0000);
+                if back.spawn().is_ok() {
+                    tracing::info!("откат выполнен — запущен предыдущий exe");
+                } else {
+                    tracing::error!("не удалось запустить восстановленный exe");
+                }
+            } else {
+                tracing::error!("откат не удался — нет резервной копии .old.exe");
+            }
+            std::process::exit(1);
+        }
 
         tracing::info!("плеер обновлён до v{} — перезапуск", info.latest);
         std::process::exit(0);
@@ -522,6 +617,7 @@ fn send_heartbeat(
     status: PlayerStatus,
     error: Option<String>,
     uptime_secs: u64,
+    name: Option<&str>,
 ) -> anyhow::Result<()> {
     let hb = Heartbeat {
         device_id: device_id.to_string(),
@@ -529,6 +625,7 @@ fn send_heartbeat(
         current_media: None,
         error,
         uptime_secs,
+        name: name.map(str::to_string),
     };
     let resp = ureq::post(&format!("{server}/api/player/heartbeat"))
         .timeout(Duration::from_secs(10))

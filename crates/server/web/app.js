@@ -1893,6 +1893,16 @@ async function refreshUpdate() {
   } else {
     btn.hidden = true;
   }
+  // Этап 11: кнопка «↩ Откат» — когда есть резервная копия .old.exe.
+  const rb = $("#rollback-btn");
+  if (s.can_rollback) {
+    rb.hidden = false;
+    rb.title = s.rolled_back
+      ? `Версия ${s.rolled_back} уже откатывалась автоматически. Откатить сервер на предыдущую версию`
+      : "Откатить сервер на предыдущую версию (резервная копия .old.exe)";
+  } else {
+    rb.hidden = true;
+  }
 }
 
 $("#update-btn").addEventListener("click", async () => {
@@ -1912,6 +1922,24 @@ $("#update-btn").addEventListener("click", async () => {
     setTimeout(() => location.reload(), 15000);
   } catch (e) {
     toast("Не удалось обновить: " + e.message, true);
+  }
+});
+
+// Кнопка «↩ Откат» (этап 11): вернуть предыдущую версию из .old.exe.
+$("#rollback-btn").addEventListener("click", async () => {
+  if (
+    !(await askConfirm(
+      "Откатить сервер на предыдущую версию? Сервер перезапустится примерно на 10 секунд — панель и плееры будут временно недоступны.",
+      "Откатить"
+    ))
+  )
+    return;
+  try {
+    const r = await api("/api/update/rollback", { method: "POST" });
+    toast(r.message || "Сервер откатывается и перезапускается…");
+    setTimeout(() => location.reload(), 15000);
+  } catch (e) {
+    toast("Откат не удался: " + e.message, true);
   }
 });
 
@@ -1940,6 +1968,12 @@ $("#check-btn").addEventListener("click", async () => {
     btn.disabled = false;
     btn.textContent = label;
   }
+});
+
+// Кнопка «⬇ Скачать плеер»: сервер генерирует launcher (.cmd) со своим
+// адресом — скачать и запустить двойным кликом на чистом ТВ-ПК.
+$("#player-installer").addEventListener("click", () => {
+  location.href = "/api/installer";
 });
 
 refreshUpdate();

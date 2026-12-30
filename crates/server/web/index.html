@@ -19,11 +19,16 @@
   <span id="version" class="version" title="Версия сервера и номер сборки"></span>
   <button id="check-btn" class="check-btn" title="Проверить последний релиз на GitHub (фоновая проверка — раз в 30 минут)">⟳ Проверить</button>
   <button id="update-btn" class="update-btn" hidden title="Доступно обновление сервера"></button>
+  <button id="rollback-btn" class="rollback-btn" hidden title="Откатить сервер на предыдущую версию (есть резервная копия .old.exe)">↩ Откат</button>
 </header>
 
 <main>
   <!-- Устройства -->
   <section id="tab-devices" class="tab-page active">
+    <div class="toolbar">
+      <button id="player-installer" title="Launcher установки плеера для чистого ТВ-ПК: скачать и запустить двойным кликом на ТВ-ПК (права администратора не нужны)">⬇ Скачать плеер</button>
+      <span class="toolbar-spacer"></span>
+    </div>
     <table>
       <thead>
         <tr><th>Имя</th><th>IP</th><th>Плейлист</th><th>Громкость</th><th>Статус</th><th>Последний сигнал</th><th>Работает</th><th>Расписание</th><th>Управление</th><th>Экран</th></tr>

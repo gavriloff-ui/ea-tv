@@ -22,6 +22,8 @@ use crate::media;
 pub struct AppState {
     pub pool: SqlitePool,
     pub data_dir: PathBuf,
+    /// Порт, на котором слушает сервер (для генератора launcher'а плеера).
+    pub port: u16,
 }
 
 type ApiError = (StatusCode, String);
@@ -754,16 +756,30 @@ impl From<DeviceRow> for Device {
     }
 }
 
-/// Регистрация/обновление плеера: новый устройства получает имя-заготовку,
-/// существующее — только обновляем ip и last_seen.
-async fn upsert_device(pool: &SqlitePool, id: &str, ip: Option<&str>) -> Result<(), ApiError> {
+/// Регистрация/обновление плеера: новое устройство получает имя-заготовку
+/// (или имя из heartbeat — его задаёт установщик плеера), существующее —
+/// только обновляем ip и last_seen (имя на дашборде могут переименовать
+/// вручную, heartbeat его не перетирает).
+async fn upsert_device(
+    pool: &SqlitePool,
+    id: &str,
+    ip: Option<&str>,
+    name: Option<&str>,
+) -> Result<(), ApiError> {
     let now = chrono::Utc::now().to_rfc3339();
+    // Имя из плеера: обрезаем пустое/длинное; для новой записи — оно, иначе заготовка.
+    let clean = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let display =
+        clean.unwrap_or_else(|| format!("Плеер-{}", &id.chars().take(8).collect::<String>()));
     sqlx::query(
         "INSERT INTO devices (id, name, ip, last_seen, status) VALUES (?, ?, ?, ?, 'idle')
          ON CONFLICT(id) DO UPDATE SET ip = excluded.ip, last_seen = excluded.last_seen",
     )
     .bind(id)
-    .bind(format!("Плеер-{}", &id.chars().take(8).collect::<String>()))
+    .bind(display)
     .bind(ip)
     .bind(&now)
     .execute(pool)
@@ -951,7 +967,7 @@ pub async fn player_state(
     Query(q): Query<StateQuery>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Result<Json<PlayerStateResponse>, ApiError> {
-    upsert_device(&state.pool, &q.device, Some(&addr.ip().to_string())).await?;
+    upsert_device(&state.pool, &q.device, Some(&addr.ip().to_string()), None).await?;
 
     let playlist = match fetch_device_playlist(&state.pool, &q.device).await? {
         Some(pid) => Some(PlaylistDetail {
@@ -1035,7 +1051,8 @@ pub async fn heartbeat(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(hb): Json<Heartbeat>,
 ) -> Result<StatusCode, ApiError> {
-    upsert_device(&state.pool, &hb.device_id, Some(&addr.ip().to_string())).await?;
+    upsert_device(&state.pool, &hb.device_id, Some(&addr.ip().to_string()), hb.name.as_deref())
+        .await?;
     let now = chrono::Utc::now().to_rfc3339();
     let status = match hb.status {
         PlayerStatus::Playing => "playing",

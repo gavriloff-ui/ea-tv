@@ -134,6 +134,11 @@ pub struct Heartbeat {
     /// Время работы плеера с запуска, секунды (для дашборда).
     #[serde(default)]
     pub uptime_secs: u64,
+    /// Имя устройства (из config.json — задаётся установщиком плеера).
+    /// Сервер применяет его только при первой регистрации; старые плееры
+    /// поле не отправляют — обратная совместимость через `default`.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Ожидающая выполнения команда (id нужен для ack).
@@ -202,6 +207,18 @@ mod tests {
         assert!(!version_gt("0.7.0", "0.7.0"));
         assert!(!version_gt("0.6.9", "0.7.0"));
         assert!(version_gt("1.0", "0.99.99"));
+    }
+
+    #[test]
+    fn heartbeat_name_backward_compatible() {
+        // Старый плеер (без поля name) — десериализуется как None.
+        let old = r#"{"device_id":"abc","status":"idle","current_media":null,"error":null}"#;
+        let hb: super::Heartbeat = serde_json::from_str(old).expect("старый heartbeat");
+        assert_eq!(hb.name, None);
+        // Новый плеер — имя приходит.
+        let new = r#"{"device_id":"abc","status":"idle","current_media":null,"error":null,"name":"ТВ-зал"}"#;
+        let hb: super::Heartbeat = serde_json::from_str(new).expect("новый heartbeat");
+        assert_eq!(hb.name.as_deref(), Some("ТВ-зал"));
     }
 
     #[test]

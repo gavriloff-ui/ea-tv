@@ -5,6 +5,7 @@
 
 mod api;
 mod db;
+mod installer;
 mod media;
 mod update;
 
@@ -74,9 +75,48 @@ async fn main() {
     shared::logging::init("server", &data_dir);
     update::init(&data_dir);
 
+    // Этап 11: guard обновления при старте — счётчик запусков после подмены
+    // exe; при исчерпании попыток откатывает exe и организует перезапуск
+    // (процесс паркуется до отложенного выхода).
+    let update_pending = match update::startup_guard() {
+        update::StartupOutcome::RolledBack => {
+            std::future::pending::<()>().await;
+            return;
+        }
+        update::StartupOutcome::PendingConfirm => true,
+        update::StartupOutcome::Normal => false,
+    };
+
     let pool = db::open(&data_dir).await.expect("не удалось открыть базу данных");
     tracing::info!("база данных: {}", data_dir.display());
-    let state = api::AppState { pool, data_dir };
+
+    // Порт можно переопределить (тесты, несколько инстансов): EA_TV_ADDR=host:port.
+    let addr = std::env::var("EA_TV_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    // Повтор привязки порта: после самообновления новый процесс стартует,
+    // пока старый ещё держит порт — ждём освобождения (до ~15 секунд).
+    let listener = {
+        let mut attempts = 0u32;
+        loop {
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => break l,
+                Err(e) if attempts < 30 => {
+                    attempts += 1;
+                    tracing::warn!("порт {addr} занят ({e}) — повтор через 0.5 c");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => panic!("не удалось занять порт {addr}: {e}"),
+            }
+        }
+    };
+    tracing::info!("EA-TV server запущен: http://{}", listener.local_addr().expect("адрес"));
+    let addr = listener.local_addr().expect("адрес");
+    update::set_port(addr);
+
+    let state = api::AppState {
+        pool,
+        data_dir,
+        port: addr.port(),
+    };
 
     let app = Router::new()
         .route("/", get(index))
@@ -114,7 +154,13 @@ async fn main() {
         .route("/api/update/status", get(update::status_handler))
         .route("/api/update/check", axum::routing::post(update::check_handler))
         .route("/api/update/apply", axum::routing::post(update::apply_handler))
+        .route(
+            "/api/update/rollback",
+            axum::routing::post(update::rollback_handler),
+        )
         .route("/api/updates/player", get(update::player_file_handler))
+        // Launcher установки клиентского плеера (.cmd со встроенным адресом).
+        .route("/api/installer", get(installer::handler))
         // Дашборд (статика из бинарника)
         .route("/style.css", get(asset))
         .route("/app.js", get(asset))
@@ -122,35 +168,31 @@ async fn main() {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
         .with_state(state);
 
-    // Порт можно переопределить (тесты, несколько инстансов): EA_TV_ADDR=host:port.
-    let addr = std::env::var("EA_TV_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-    // Повтор привязки порта: после самообновления новый процесс стартует,
-    // пока старый ещё держит порт — ждём освобождения (до ~15 секунд).
-    let listener = {
-        let mut attempts = 0u32;
-        loop {
-            match tokio::net::TcpListener::bind(&addr).await {
-                Ok(l) => break l,
-                Err(e) if attempts < 30 => {
-                    attempts += 1;
-                    tracing::warn!("порт {addr} занят ({e}) — повтор через 0.5 c");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                Err(e) => panic!("не удалось занять порт {addr}: {e}"),
-            }
-        }
-    };
-
-    tracing::info!("EA-TV server запущен: http://{}", listener.local_addr().expect("адрес"));
-
     // Фоновые проверки последнего релиза (GitHub) и кэш бинарников обновлений.
     update::spawn_background();
+    // Этап 11: подтверждение обновления (снятие меток через 30 c живой работы).
+    update::spawn_confirm(update_pending);
+
+    // Этап 11: остановка слушателя по запросу — самообновление в неслужебном
+    // режиме гасит порт старого процесса, чтобы новый привязался и его
+    // удалось пробовать до отложенного выхода.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    update::set_shutdown_tx(shutdown_tx);
 
     // ConnectInfo нужен хендлерам плеера (IP устройства в heartbeat/state).
-    axum::serve(
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .expect("сервер аварийно завершился");
+    );
+    tokio::select! {
+        r = serve => r.expect("сервер аварийно завершился"),
+        _ = shutdown_rx => {
+            tracing::info!("слушатель остановлен по запросу (самообновление)");
+        }
+    }
+    // Если идёт наблюдение за обновлённым exe — задача пробы решит судьбу
+    // процесса (отложенный выход либо откат), main не завершается раньше.
+    if update::rollback_watch_active() {
+        std::future::pending::<()>().await;
+    }
 }

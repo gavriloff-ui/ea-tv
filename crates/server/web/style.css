@@ -79,6 +79,19 @@ nav { display: flex; gap: 4px; }
   background: transparent;
   border-color: var(--red);
 }
+.rollback-btn {
+  margin-left: 10px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--yellow);
+  background: transparent;
+  border: 1px solid var(--yellow);
+  border-radius: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rollback-btn:hover { filter: brightness(1.1); }
 .check-btn {
   margin-left: 10px;
   padding: 3px 10px;
