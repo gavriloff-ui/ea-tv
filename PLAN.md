@@ -190,7 +190,7 @@ axum + SQLite: загрузка файлов, CRUD плейлистов и эл�
 **ACCEPT:** документ закоммичен и запушен; принципы согласованы с текущим
 поведением v0.7.0 и приняты заказчиком.
 
-### Этап 9 — Конвейер релизов через GitHub Actions
+### Этап 9 — Конвейер релизов через GitHub Actions — ✅ готов (v0.7.2)
 Пуш тега `v*` → CI (`windows-latest`): `cargo build --release` +
 `cargo test` → GitHub Release с `ea-tv-server.exe`, `ea-tv-player.exe`,
 `SHA256SUMS.txt` и notes из записи `CHANGELOG.md`. Локально —
@@ -198,6 +198,14 @@ axum + SQLite: загрузка файлов, CRUD плейлистов и эл�
 `scripts/release.ps1` остаётся резервным путём.
 **ACCEPT:** пуш тестового тега создаёт Release с обоими артефактами и
 хэшами; сервер подбирает его через `POST /api/update/check` (SHA256 совпал).
+
+**Проверено 2026-12-30:** тег `v0.7.2` → CI на windows-latest (тесты 1:54,
+сборка 3:06) → Release «EA-TV v0.7.2» с обоими exe и `SHA256SUMS.txt`;
+`sha256sum -c` — OK/OK. Сервер (Linux-сборка) сам подобрал релиз:
+`POST /api/update/check` — успех, артефакты закешированы в `<data>/updates/`,
+размеры и SHA-256 совпали, `latest.json` записан. По ходу приёмки исправлены:
+гонка `*.part` при параллельных проверках обновлений (ложная ошибка rename),
+дублирование строк лога, `actions/checkout` v4→v5 — всё в v0.7.3.
 
 ### Этап 10 — Сервер как служба Windows
 Обёртка WinSW + `scripts/install-service.ps1`: регистрация службы
