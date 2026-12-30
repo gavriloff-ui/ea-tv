@@ -1,0 +1,85 @@
+# Релиз EA-TV: пуш тега v* (например v0.7.2) -> сборка на Windows ->
+# GitHub Release с артефактами. Тег готовит scripts/release.sh (bump версии,
+# запись в CHANGELOG, коммит, тег, push). Сервер — хаб обновлений — сам
+# подбирает последний релиз (releases/latest) раз в 30 минут.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write # gh release create
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build.rs вшивает короткий хэш коммита в бинарник
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Версия в Cargo.toml должна совпадать с тегом
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          $cargo = Get-Content Cargo.toml -Raw
+          $pattern = 'version\s*=\s*"' + [regex]::Escape($tag) + '"'
+          if ($cargo -notmatch $pattern) {
+            throw "Версия в Cargo.toml не $tag (тег: ${{ github.ref_name }}) — сначала bump (scripts/release.sh)"
+          }
+
+      - name: Тесты
+        run: cargo test --workspace
+
+      - name: Сборка
+        run: cargo build --release --workspace
+
+      - name: Артефакты и хэши (SHA256SUMS.txt)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $assets = "target/release/ea-tv-server.exe", "target/release/ea-tv-player.exe"
+          foreach ($a in $assets) {
+            if (-not (Test-Path $a)) { throw "не найден артефакт: $a" }
+            "{0}: {1:N1} MiB" -f $a, ((Get-Item $a).Length / 1MB)
+          }
+          $lines = foreach ($a in $assets) {
+            $h = (Get-FileHash $a -Algorithm SHA256).Hash.ToLower()
+            "$h  $(Split-Path $a -Leaf)"
+          }
+          $lines | Set-Content SHA256SUMS.txt -Encoding utf8NoBOM
+          Get-Content SHA256SUMS.txt
+
+      - name: Заметки релиза из CHANGELOG
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $ver = [regex]::Escape($tag.TrimStart("v"))
+          $changelog = Get-Content CHANGELOG.md -Raw
+          if ($changelog -match "(?ms)^## v$ver[^\r\n]*\r?\n(.*?)(?=^## |\Z)") {
+            $notes = $Matches[1].Trim()
+          } else {
+            $notes = "(в CHANGELOG.md нет записи для $tag)"
+          }
+          $header = "Автоматическая сборка EA-TV $tag (GitHub Actions, windows-latest)."
+          $footer = "Артефакты: ea-tv-server.exe, ea-tv-player.exe, SHA256SUMS.txt (SHA-256). Сервер подбирает обновления с GitHub Releases автоматически (проверка раз в 30 минут)."
+          Set-Content release-notes.md -Value @($header, "", $notes, "", $footer) -Encoding utf8NoBOM
+          Get-Content release-notes.md
+
+      - name: GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag target/release/ea-tv-server.exe target/release/ea-tv-player.exe SHA256SUMS.txt --title "EA-TV $tag" --notes-file release-notes.md
