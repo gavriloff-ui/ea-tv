@@ -683,14 +683,12 @@ fn ensure_cached(
     let resp = ureq::get(&url)
         .timeout(Duration::from_secs(300))
         .call()?;
-    // Ожидаемый объём: из плейлиста, иначе из Content-Length сервера.
+    // Ожидаемый объём: из плейлиста, иначе из Content-Length сервера
+    // (ureq 2.x: Response::header — одиночный заголовок, не map).
     let expect = if expected_size > 0 {
         Some(expected_size as u64)
     } else {
-        resp.headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok())
+        resp.header("content-length").and_then(|s| s.parse().ok())
     };
     let part = cache.join(format!("{media_id}.mp4.part"));
     let result = (|| -> anyhow::Result<()> {
