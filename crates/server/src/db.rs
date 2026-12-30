@@ -67,7 +67,11 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
         .filename(db_path)
         .create_if_missing(true)
         // WAL: чтения не блокируют запись.
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        // Ждать захвата блокировки, а не падать сразу (0.8.2): в логе инцидента
+        // sqlx выдавал slow-acquire 2.5-9.9 c, когда несколько процессов (зомби
+        // после неудачного обновления) писали в одну базу.
+        .busy_timeout(std::time::Duration::from_secs(10));
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(opts)

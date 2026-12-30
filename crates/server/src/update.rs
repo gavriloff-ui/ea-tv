@@ -12,8 +12,10 @@
 //!
 //! Этап 11 (откаты):
 //! - авто (неслужебный режим): после подмены exe старый процесс гасит свой
-//!   слушатель и пробует новое (`/api/version` до 30 c); не ответило —
-//!   снимает новый exe, возвращает `.old.exe` на место и запускает его;
+//!   слушатель и пробует новое (`/api/version` на loopback, до 30 c, жёсткий
+//!   внешний таймаут); проба advisory: ребёнок жив — судьбу решает
+//!   startup_guard, ребёнок мёртв — снимает новый exe, возвращает `.old.exe`
+//!   на место и запускает его;
 //! - авто (любой режим): счётчик запусков после метки `updates/applied` —
 //!   три старта подряд менее чем за 5 минут откатывают exe назад (разрыв
 //!   между попытками > 5 минут сбрасывает счётчик: это плановая перезагрузка,
@@ -24,6 +26,18 @@
 //! - автооткат записывает метку `updates/rejected` (версия + время, живёт
 //!   24 ч) — повторное применение откатанной версии отклоняется, цикл
 //!   «применить → откатить → применить» невозможен.
+//!
+//! Исправления 0.8.2 (после инцидента 0.8.0 → 0.8.1):
+//! - кэш бинарников помечается версией (сайдкар `<name>.version`), а не только
+//!   размером: два релиза могут содержать бинарники ровно одинакового размера;
+//! - apply_server перепроверяет кэш по релизу перед подменой exe;
+//! - rename/copy повторяются с бэкоффом (антивирус может временно блокировать
+//!   свежескачанный exe), каждая неудача логируется;
+//! - только один apply за процесс (защита от повторного нажатия/гонки);
+//! - парковка main во время наблюдения за откатом ограничена таймаутом —
+//!   зомби-родители больше невозможны;
+//! - проба нового exe ходит на loopback (127.0.0.1) с жёстким таймаутом
+//!   соединения и носит advisory-характер (см. выше).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -63,6 +77,10 @@ const CONFIRM_SECS: u64 = 30;
 const REJECT_TTL_SECS: u64 = 24 * 3600;
 /// Окно пробы нового exe после подмены (неслужебный режим).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Жёсткий предел парковки main во время наблюдения за откатом: если задача
+/// пробы по какой-то причине мертва, процесс не должен висеть вечно
+/// (инцидент 0.8.1: зомби-родители). Обычно задача разрешается за ~40 с.
+pub const WATCH_PARK_TIMEOUT: Duration = Duration::from_secs(90);
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Адрес, на котором слушает сервер (нужен пробе нового exe после подмены;
@@ -79,6 +97,9 @@ static SPAWNED_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 /// Идёт наблюдение за обновлённым exe: главный поток не выходит, пока
 /// задача пробы не решит судьбу процесса.
 static ROLLBACK_WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Apply уже выполняется: повторный apply (двойное нажатие кнопки, гонка с
+/// фоновой проверкой) отклоняется до перезапуска процесса (0.8.2).
+static APPLY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Что мы знаем о последнем релизе (кэш `<data>/updates/latest.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +176,29 @@ struct GhAsset {
     browser_download_url: String,
 }
 
+/// Путь к сайдкар-файлу с версией закешированного бинарника (`<name>.version`).
+fn sidecar_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.version"))
+}
+
+/// Закешированный файл принадлежит данному релизу: совпали версия (сайдкар)
+/// и размер.
+///
+/// Одного размера недостаточно: серверные exe релизов 0.8.0 и 0.8.1 имели
+/// ровно одинаковый размер, и кэш «по размеру» пропускал старый бинарник
+/// под меткой нового релиза (инцидент 0.8.1, исправлено в 0.8.2).
+fn cache_file_ok(dir: &Path, name: &str, version: &str, size: u64) -> bool {
+    let size_ok = dir
+        .join(name)
+        .metadata()
+        .map(|m| m.len() == size)
+        .unwrap_or(false);
+    let ver_ok = std::fs::read_to_string(sidecar_path(dir, name))
+        .map(|s| s.trim() == version)
+        .unwrap_or(false);
+    size_ok && ver_ok
+}
+
 /// Проверить последний релиз и докачать бинарники (блокирующий ureq —
 /// обёрнут в spawn_blocking).
 pub async fn check() -> Result<CachedRelease, String> {
@@ -180,7 +224,11 @@ pub async fn check() -> Result<CachedRelease, String> {
 
 fn check_blocking(dir: &Path) -> Result<CachedRelease, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
-    let resp = ureq::get(&api_url())
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .build();
+    let resp = agent
+        .get(&api_url())
         .set("User-Agent", "ea-tv-server")
         .timeout(Duration::from_secs(30))
         .call()
@@ -200,10 +248,14 @@ fn check_blocking(dir: &Path) -> Result<CachedRelease, String> {
             _ => continue,
         };
         let path = dir.join(name);
-        let cached_ok = std::fs::metadata(&path).map(|m| m.len() == a.size).unwrap_or(false);
-        if !cached_ok {
+        // Валидность — по версии (сайдкар) и размеру: одного размера
+        // недостаточно (см. cache_file_ok, 0.8.2).
+        if !cache_file_ok(dir, name, &version, a.size) {
             download(&a.browser_download_url, &path, a.size)
                 .map_err(|e| format!("скачивание {name}: {e}"))?;
+            // Сайдкар с версией — после успешной загрузки. Не удалось записать:
+            // не фатально, следующая проверка просто перекачает файл.
+            let _ = std::fs::write(sidecar_path(dir, name), &version);
         }
         match name {
             SERVER_ASSET => server_size = Some(a.size),
@@ -242,7 +294,12 @@ fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
         seq
     ));
     let result = (|| -> Result<(), String> {
-        let resp = ureq::get(url)
+        // Таймаут соединения — как и у пробы (0.8.2).
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .build();
+        let resp = agent
+            .get(url)
             .set("User-Agent", "ea-tv-server")
             .timeout(DOWNLOAD_TIMEOUT)
             .call()
@@ -272,6 +329,36 @@ fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
         let _ = std::fs::remove_file(&part);
     }
     result
+}
+
+/// Повтор файловой операции с бэкоффом (0.8.2): антивирус может временно
+/// блокировать свежескачанный exe — «Отказано в доступе» на rename во время
+/// инцидента. Каждый неудачный attempt логируется: молчаливых отказов
+/// диагностировать невозможно. Итого до ~6 с (200 мс × 2^0..4).
+fn retry_io<F>(what: &str, mut op: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut delay = Duration::from_millis(200);
+    let mut last = op();
+    for attempt in 1..=5 {
+        if last.is_ok() {
+            return Ok(());
+        }
+        let e = last.as_ref().unwrap_err();
+        if attempt < 5 {
+            tracing::error!("{what}: попытка {attempt}/5 не удалась: {e} — повтор через {delay:?}");
+        } else {
+            tracing::error!("{what}: попытка {attempt}/5 не удалась: {e} — попыток больше нет");
+        }
+        if attempt == 5 {
+            break;
+        }
+        std::thread::sleep(delay);
+        delay *= 2;
+        last = op();
+    }
+    last
 }
 
 /// Статус для дашборда.
@@ -305,6 +392,14 @@ pub fn status() -> Status {
 /// Информация об обновлении для ответа плееру (None — плеерного exe в кэше нет).
 pub fn player_info() -> Option<shared::UpdateInfo> {
     let cache = read_cache()?;
+    let dir = updates_dir()?;
+    // Не рекламируем кэш, если он не от последнего релиза (версия/размер не
+    // совпали): плеер скачал бы старый бинарник и зациклился бы на
+    // «скачал → всё ещё старая версия» (0.8.2).
+    let expect_size = cache.player_size?;
+    if !cache_file_ok(&dir, PLAYER_ASSET, &cache.version, expect_size) {
+        return None;
+    }
     let path = player_asset()?;
     Some(shared::UpdateInfo {
         latest: cache.version.clone(),
@@ -538,10 +633,14 @@ fn restore_backup() -> Result<(), String> {
     }
     // Переименовать работающий exe на Windows можно (запрещено только
     // удаление/перезапись) — тем же приёмом пользуется apply_server.
+    // С повторами: антивирус может временно блокировать свежий файл
+    // («Отказано в доступе» инцидента 0.8.1, исправлено в 0.8.2).
     if let Some(r) = rejected_path() {
-        let _ = std::fs::rename(&exe, &r);
+        let _ = retry_io("укладка текущего exe в .rejected.exe", || {
+            std::fs::rename(&exe, &r)
+        });
     }
-    std::fs::rename(&backup, &exe)
+    retry_io("возврат .old.exe на место", || std::fs::rename(&backup, &exe))
         .map_err(|e| format!("не удалось вернуть .old.exe на место: {e}"))?;
     clear_markers();
     Ok(())
@@ -586,14 +685,32 @@ fn schedule_restart_after_swap(reason: &str) {
 /// счётчик запусков при старте (`startup_guard`).
 ///
 /// В неслужебном режиме после подмены старый процесс гасит свой слушатель и
-/// пробует новое exe (`/api/version` до PROBE_TIMEOUT): ответило — выходим,
-/// не ответило — убиваем новый процесс, возвращаем `.old.exe` на место и
-/// запускаем его (автооткат, этап 11).
+/// пробует новое exe (`/api/version` на loopback, жёсткий таймаут). Проба
+/// advisory (0.8.2): ответило — выходим; не ответило, но потомок жив —
+/// выходим и судьбу решает startup_guard (не убиваем потенциально живой
+/// сервер); потомок мёртв — возвращаем `.old.exe` на место и запускаем его
+/// (автооткат, этап 11).
 ///
 /// Защита от цикла: версия применяется только один раз (метка `updates/applied`);
 /// автоматически откатанная версия не применяется повторно в течение суток
 /// (метка `updates/rejected`).
 pub async fn apply_server() -> Result<(), String> {
+    // Только один apply за процесс: повторный вызов (двойное нажатие, гонка с
+    // фоновой проверкой) отклоняется, пока процесс не перезапустится (0.8.2).
+    if APPLY_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("обновление уже выполняется — дождитесь перезапуска сервера".into());
+    }
+    match apply_server_inner().await {
+        // Флаг намеренно остаётся поднятым: процесс скоро перезапустится.
+        Ok(()) => Ok(()),
+        Err(e) => {
+            APPLY_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+            Err(e)
+        }
+    }
+}
+
+async fn apply_server_inner() -> Result<(), String> {
     let dir = updates_dir().ok_or("каталог данных не инициализирован")?;
     let cache = read_cache().ok_or("нет данных о релизе — сначала проверьте обновления")?;
     let current = env!("CARGO_PKG_VERSION");
@@ -605,6 +722,27 @@ pub async fn apply_server() -> Result<(), String> {
     let src = dir.join(SERVER_ASSET);
     if !src.is_file() {
         return Err("серверный exe ещё не скачан — дождитесь проверки обновлений".into());
+    }
+    // Кэш обязан быть от этого релиза: сайдкар-версия + размер (0.8.2).
+    // Размер в одиночку не надёжен — релизы могут содержать бинарники
+    // одинакового размера (именно так 0.8.0 «проехал» под меткой 0.8.1).
+    let sidecar_ver = std::fs::read_to_string(sidecar_path(&dir, SERVER_ASSET))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if sidecar_ver != cache.version {
+        return Err(format!(
+            "кэшированный exe не от релиза v{} (в кэше: v{}) — выполните проверку обновлений заново",
+            cache.version,
+            if sidecar_ver.is_empty() { "?".to_string() } else { sidecar_ver }
+        ));
+    }
+    if let Some(expect) = cache.server_size {
+        let actual = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        if actual != expect {
+            return Err(format!(
+                "размер кэшированного exe {actual} не совпадает с размером релиза {expect} — выполните проверку обновлений заново"
+            ));
+        }
     }
     let marker = dir.join("applied");
     if std::fs::read_to_string(&marker)
@@ -627,11 +765,13 @@ pub async fn apply_server() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let backup = with_name(&exe, BACKUP_NAME);
     let _ = std::fs::remove_file(&backup);
-    std::fs::rename(&exe, &backup)
+    // Rename/copy — с повторами: антивирус может временно блокировать
+    // свежескачанный exe («Отказано в доступе» во время инцидента, 0.8.2).
+    retry_io("откладывание текущего exe", || std::fs::rename(&exe, &backup))
         .map_err(|e| format!("не удалось отложить текущий exe: {e}"))?;
-    if let Err(e) = std::fs::copy(&src, &exe) {
+    if let Err(e) = retry_io("установка нового exe", || std::fs::copy(&src, &exe).map(|_| ())) {
         // Не получилось — возвращаем старый exe на место.
-        let _ = std::fs::rename(&backup, &exe);
+        let _ = retry_io("возврат старого exe", || std::fs::rename(&backup, &exe));
         return Err(format!("не удалось скопировать новый exe: {e}"));
     }
     std::fs::write(&marker, &cache.version).map_err(|e| e.to_string())?;
@@ -679,25 +819,47 @@ pub async fn apply_server() -> Result<(), String> {
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        match probe_new_exe().await {
+        // Жёсткий внешний таймаут пробы: задача обязана завершиться, даже если
+        // сама проба зависнет (инцидент 0.8.1: родитель повис навсегда).
+        let probe_result = match tokio::time::timeout(
+            PROBE_TIMEOUT + Duration::from_secs(10),
+            probe_new_exe(),
+        )
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => Err("проба не завершилась за отведённое время".to_string()),
+        };
+        match probe_result {
             Ok(()) => {
                 tracing::info!("обновление до v{version} подтверждено пробой /api/version");
+                ROLLBACK_WATCH.store(false, std::sync::atomic::Ordering::SeqCst);
                 std::process::exit(0);
             }
             Err(e) => {
-                tracing::error!(
-                    "новое exe не подтвердилось ({e}) — откат на предыдущую версию"
-                );
-                if let Ok(mut slot) = SPAWNED_CHILD.lock() {
-                    if let Some(mut child) = slot.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
+                // Проба не подтвердила — но вердикт зависит от потомка (0.8.2):
+                // если он жив, новый сервер, возможно, просто поднимается —
+                // НЕ убиваем его и не откатываем; судьбу решат startup_guard
+                // (три неудачных старта подряд) и дашборд. Откатываемся только
+                // когда потомок точно мёртв.
+                if child_alive() {
+                    tracing::warn!(
+                        "новое exe не подтвердилось пробой ({e}), но процесс жив — \
+                         не убиваем его; если он нежизнеспособен, startup_guard \
+                         откатит его после {MAX_FAILED_STARTS} запусков"
+                    );
+                    ROLLBACK_WATCH.store(false, std::sync::atomic::Ordering::SeqCst);
+                    std::process::exit(0);
                 }
+                tracing::error!(
+                    "новое exe не подтвердилось ({e}) и процесс мёртв — \
+                     откат на предыдущую версию"
+                );
                 match restore_backup() {
                     Ok(()) => write_rejected(&version),
                     Err(re) => tracing::error!("не удалось вернуть резервную копию: {re}"),
                 }
+                ROLLBACK_WATCH.store(false, std::sync::atomic::Ordering::SeqCst);
                 schedule_restart_after_swap("автооткат: запущен предыдущий exe");
             }
         }
@@ -705,32 +867,78 @@ pub async fn apply_server() -> Result<(), String> {
     Ok(())
 }
 
+/// Жив ли потомок, запущенный при подмене exe (0.8.2).
+///
+/// Консервативно: статус неизвестен или потомка вообще не было — считаем
+/// живым. Убивать и откатывать без доказательств смерти нельзя — именно
+/// это породило зомби-родителей инцидента 0.8.1.
+fn child_alive() -> bool {
+    let Ok(mut slot) = SPAWNED_CHILD.lock() else {
+        return true;
+    };
+    match slot.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                tracing::info!("дочерний процесс (новое exe) завершился: {status}");
+                false
+            }
+            Err(e) => {
+                tracing::error!("не удалось получить статус дочернего процесса: {e}");
+                true
+            }
+        },
+        None => true,
+    }
+}
+
+/// Loopback-версия адреса для пробы (0.8.2): подключение к 0.0.0.0 на
+/// Windows может висеть бесконечно (инцидент: проба не разрешалась ни разу),
+/// а 127.0.0.1 резолвится всегда.
+fn probe_addr(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    let ip = if addr.ip().is_unspecified() {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        addr.ip()
+    };
+    std::net::SocketAddr::new(ip, addr.port())
+}
+
 /// Пробы нового exe: ждём, пока он привяжет порт и ответит на /api/version.
 /// Любой HTTP-ответ считается признаком жизни (код не важен).
+///
+/// Цикл ограничен дедлайном; вызывающий сторона дополнительно оборачивает
+/// пробу жёстким внешним таймаутом. У каждой попытки свой таймаут соединения
+/// (0.8.2: раньше connect оставался без таймаута и мог висеть вечно).
 async fn probe_new_exe() -> Result<(), String> {
-    let addr = *PORT.get().ok_or("адрес сервера неизвестен")?;
+    let addr = probe_addr(*PORT.get().ok_or("адрес сервера неизвестен")?);
     let url = format!("http://{addr}/api/version");
     let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
     loop {
         let url = url.clone();
-        let resp = tokio::time::timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            tokio::task::spawn_blocking(move || {
-                ureq::get(&url)
-                    .set("User-Agent", "ea-tv-server")
-                    .timeout(Duration::from_secs(3))
-                    .call()
-                    .map(|r| r.status())
-            }),
-        )
+        let resp = tokio::task::spawn_blocking(move || {
+            // Отдельный агент: таймаут соединения (0.8.2: раньше connect
+            // оставался без таймаута и мог висеть вечно).
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(2))
+                .build();
+            agent
+                .get(&url)
+                .set("User-Agent", "ea-tv-server")
+                .timeout(Duration::from_secs(3))
+                .call()
+                .map(|r| r.status())
+        })
         .await;
         match resp {
-            Ok(Ok(Ok(_status))) => return Ok(()),
-            Ok(Ok(Err(_))) => {
+            Ok(Ok(_status)) => return Ok(()),
+            Ok(Err(_)) => {
                 // Новый exe ещё не поднялся — повторяем до дедлайна.
             }
-            Ok(Err(e)) => return Err(format!("проба упала: {e}")),
-            Err(_) => return Err(format!("новое exe не ответило за {:?}", PROBE_TIMEOUT)),
+            Err(e) => return Err(format!("проба упала: {e}")),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("новое exe не ответило за {:?}", PROBE_TIMEOUT));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -890,5 +1098,54 @@ mod tests {
         std::fs::write(&path, "   \n").unwrap();
         assert_eq!(read_applied(), None);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Кэш валиден только по паре «версия (сайдкар) + размер»: инцидент
+    /// 0.8.1 показал, что одного размера недостаточно.
+    #[test]
+    fn cache_file_keyed_by_version_not_size() {
+        let dir = test_dir().join("updates");
+        let name = "cache_test.exe";
+        let sidecar = dir.join(format!("{name}.version"));
+        // Файл нужного размера, но без сайдкара — не валиден.
+        std::fs::write(dir.join(name), [0u8; 16]).unwrap();
+        assert!(!cache_file_ok(&dir, name, "0.8.1", 16));
+        // Сайдкар с чужой версией — не валиден.
+        std::fs::write(&sidecar, "0.8.0").unwrap();
+        assert!(!cache_file_ok(&dir, name, "0.8.1", 16));
+        // Версия и размер совпали — валиден (пробелы/перевод строки — ок).
+        std::fs::write(&sidecar, "0.8.1\n").unwrap();
+        assert!(cache_file_ok(&dir, name, "0.8.1", 16));
+        // Размер не совпал — не валиден.
+        assert!(!cache_file_ok(&dir, name, "0.8.1", 17));
+        std::fs::remove_file(dir.join(name)).ok();
+        std::fs::remove_file(&sidecar).ok();
+    }
+
+    #[test]
+    fn probe_addr_loops_back_unspecified() {
+        use std::net::SocketAddr;
+        let any4: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        assert_eq!(probe_addr(any4), "127.0.0.1:8080".parse().unwrap());
+        let any6: SocketAddr = "[::]:8080".parse().unwrap();
+        assert_eq!(probe_addr(any6), "127.0.0.1:8080".parse().unwrap());
+        // Конкретный IP не трогаем.
+        let specific: SocketAddr = "192.168.77.242:8080".parse().unwrap();
+        assert_eq!(probe_addr(specific), specific);
+    }
+
+    #[test]
+    fn retry_io_succeeds_after_failures() {
+        let mut attempts = 0;
+        let res = retry_io("test", || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::other("временная блокировка"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
     }
 }
