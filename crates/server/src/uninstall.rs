@@ -114,21 +114,6 @@ try {
         }
     }
 
-    # Запись устройства на сервере (best-effort: старый сервер эндпоинт не
-    # понимает, либо сервер недоступен - тогда удаляем на дашборде вручную).
-    if ($cfgServer -and $cfgDeviceId) {
-        try {
-            Invoke-RestMethod -Uri "$($cfgServer.TrimEnd('/'))/api/devices/$cfgDeviceId" -Method Delete -TimeoutSec 15 | Out-Null
-            Write-Host "Запись устройства удалена с сервера ($cfgDeviceId)."
-        } catch {
-            Write-Host 'Замечание: не удалось удалить запись устройства с сервера (старая версия сервера или сервер недоступен).' -ForegroundColor Yellow
-            Write-Host "- удалите устройство на дашборде вручную: $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    } else {
-        Write-Host 'config.json (или device_id/server в нём) не найден - удаление записи с сервера пропущено.' -ForegroundColor Yellow
-        Write-Host '- если устройство видно на дашборде, удалите его вручную.' -ForegroundColor Yellow
-    }
-
     # Задачи планировщика - удаляем первыми: watchdog (раз в минуту) не должен
     # успеть перезапустить плеер, пока мы его удаляем.
     if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
@@ -150,12 +135,29 @@ try {
         Write-Host 'Run-ключ удалён: HKCU\Software\Microsoft\Windows\CurrentVersion\Run\EA-TV'
     }
 
-    # Процесс плеера (если запущен).
+    # Процесс плеера (если запущен) - ОСТАНОВКА ДО удаления записи с сервера:
+    # heartbeat идёт каждые ~5 секунд и после DELETE тут же перерегистрировал
+    # бы устройство (гонка: запись вернулась бы на дашборд).
     $proc = Get-Process ea-tv-player -ErrorAction SilentlyContinue
     if ($proc) {
         Write-Host 'Останавливаю работающий плеер...'
         $proc | Stop-Process -Force
         $proc | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+
+    # Запись устройства на сервере (best-effort: старый сервер эндпоинт не
+    # понимает, либо сервер недоступен - тогда удаляем на дашборде вручную).
+    if ($cfgServer -and $cfgDeviceId) {
+        try {
+            Invoke-RestMethod -Uri "$($cfgServer.TrimEnd('/'))/api/devices/$cfgDeviceId" -Method Delete -TimeoutSec 15 | Out-Null
+            Write-Host "Запись устройства удалена с сервера ($cfgDeviceId)."
+        } catch {
+            Write-Host 'Замечание: не удалось удалить запись устройства с сервера (старая версия сервера или сервер недоступен).' -ForegroundColor Yellow
+            Write-Host "- удалите устройство на дашборде вручную: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host 'config.json (или device_id/server в нём) не найден - удаление записи с сервера пропущено.' -ForegroundColor Yellow
+        Write-Host '- если устройство видно на дашборде, удалите его вручную.' -ForegroundColor Yellow
     }
 
     # Каталог плеера: exe, config.json, кэш, метка жизни.
