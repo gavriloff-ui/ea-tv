@@ -203,17 +203,22 @@ fn apply_schedule(
 
 /// Задача планировщика Windows «EA-TV-Wake»: ежедневный запуск плеера в
 /// wake_time с RTC-таймером (WakeToRun) — будит ПК из S3 без WOL.
+/// Задача — для текущего пользователя (явный principal Interactive): задачу
+/// на другого пользователя непривилегированный зарегистрировать не может
+/// (тот же класс сбоя, что и с watchdog-задачами — инцидент 2026-12-31).
 #[cfg(windows)]
 fn register_wake_task(sched: &DeviceSchedule) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let script = format!(
-        "$a = New-ScheduledTaskAction -Execute '{}'; \
+        "$u = [Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+         $pr = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited; \
+         $a = New-ScheduledTaskAction -Execute '{}'; \
          $t = New-ScheduledTaskTrigger -Daily -At '{}'; \
          $s = New-ScheduledTaskSettingsSet -WakeToRun -AllowStartIfOnBatteries \
               -DontStopIfGoingOnBatteries; \
          Register-ScheduledTask -TaskName 'EA-TV-Wake' -Action $a -Trigger $t \
-             -Settings $s -Force | Out-Null",
-        exe.display(),
+             -Settings $s -Principal $pr -Force | Out-Null",
+        crate::watchdog::escape_ps_single(&exe.to_string_lossy()),
         sched.wake_time
     );
     let status = Command::new("powershell.exe")

@@ -90,6 +90,12 @@ fn host_fallback(headers: &HeaderMap) -> Option<String> {
 /// (предупреждение — установка продолжается, плеер поднимет watchdog) и
 /// подсказка для кода выхода 0xC0000135 (STATUS_DLL_NOT_FOUND: на ПК нет
 /// VC++ Redistributable; плеер v0.9.2+ собран с встроенным CRT).
+///
+/// v0.9.3: файлы вывода плеера читаются явно как UTF-8 (Get-Content по
+/// умолчанию трактует файл как ANSI — кириллица в ошибке превращалась в
+/// mojibake); вывод autostart показывается и при успехе — если плеер
+/// включил запасной автозапуск (Run-ключ вместо задач), предупреждение
+/// видно пользователю.
 const PS1_TEMPLATE: &str = r#"# ============================================================
 #  EA-TV - клиентский установщик плеера (сгенерирован сервером).
 #  Сервер: __SERVER__
@@ -124,7 +130,8 @@ try {
         Write-Host 'и права администратора):' -ForegroundColor Yellow
         Write-Host 'https://developer.microsoft.com/ru-ru/microsoft-edge/webview2/' -ForegroundColor Yellow
         Write-Host '(кнопка Evergreen Bootstrapper). Установка продолжается: после' -ForegroundColor Yellow
-        Write-Host 'установки Runtime плеер запустится сам, в течение минуты.' -ForegroundColor Yellow
+        Write-Host 'установки Runtime плеер запустится сам в течение минуты - если' -ForegroundColor Yellow
+        Write-Host 'регистрация автозапуска пройдёт без ошибок (см. вывод ниже).' -ForegroundColor Yellow
     }
 
     $defaultName = [Environment]::MachineName
@@ -181,12 +188,14 @@ try {
     # Автозапуск (задачи планировщика Windows - регистрирует сам плеер) и запуск.
     # Плеер - GUI-приложение: вызов через & не ждёт его завершения, поэтому
     # Start-Process -Wait -PassThru; вывод - во временные файлы, при сбое
-    # покажем настоящую причину из вывода плеера.
+    # покажем настоящую причину из вывода плеера. Читаем файлы явно как UTF-8:
+    # плеер пишет UTF-8, а Get-Content по умолчанию трактует файл как ANSI -
+    # кириллица в выводе ошибки превращалась в mojibake (инцидент 2026-12-31).
     $outF = Join-Path $env:TEMP 'ea-tv-autostart.out.txt'
     $errF = Join-Path $env:TEMP 'ea-tv-autostart.err.txt'
     Remove-Item $outF, $errF -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath $exe -ArgumentList '--autostart' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outF -RedirectStandardError $errF
-    $detail = ((Get-Content -Raw -Path $outF, $errF -ErrorAction SilentlyContinue) -join '').Trim()
+    $detail = ((Get-Content -Raw -Encoding UTF8 -Path $outF, $errF -ErrorAction SilentlyContinue) -join '').Trim()
     Remove-Item $outF, $errF -ErrorAction SilentlyContinue
     if ($p.ExitCode -ne 0) {
         $hint = ''
@@ -199,6 +208,10 @@ try {
         if ($detail) { throw "Не удалось зарегистрировать автозапуск$hint : $detail" }
         throw "Не удалось зарегистрировать автозапуск$hint (код выхода $($p.ExitCode), вывод пуст)"
     }
+    # Вывод плеера показываем и при успехе: если задачи зарегистрировать не
+    # удалось, плеер включает запасной автозапуск (Run-ключ) и предупреждает -
+    # это должно быть видно пользователю.
+    if ($detail) { Write-Host $detail }
     Start-Process -FilePath $exe
 
     Write-Host ''
@@ -248,6 +261,12 @@ mod tests {
         // Evergreen Runtime) и подсказка для 0xC0000135 (STATUS_DLL_NOT_FOUND).
         assert!(text.contains("F3017226-FE2A-4295-8BDF-00C3A9A7E4C5"));
         assert!(text.contains("-1073741515"));
+        // v0.9.3: файлы вывода плеера читаются явно как UTF-8 (Get-Content по
+        // умолчанию трактует файл как ANSI — кириллица превращалась в mojibake).
+        assert!(text.contains("Get-Content -Raw -Encoding UTF8"));
+        // v0.9.3: вывод autostart показывается и при успехе — предупреждение
+        // о запасном автозапуске (Run-ключ) должно быть видно пользователю.
+        assert!(text.contains("if ($detail) { Write-Host $detail }"));
         // Без принудительных кодовых страниц консоли: вывод через Write-Host
         // (Unicode) отображается корректно без chcp.
         assert!(!text.contains("chcp"));

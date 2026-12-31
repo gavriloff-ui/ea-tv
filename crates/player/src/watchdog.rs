@@ -16,6 +16,16 @@
 //! Run-ключа HKCU). При старте плеера `migrate_legacy`: если legacy Run-ключ
 //! ещё есть (установка до этапа 14) — мигрируем на задачи.
 //!
+//! Задачи регистрируются от текущего пользователя: явный principal
+//! (Interactive — «только при входе пользователя») и logon-триггер,
+//! ограниченный текущим пользователем. Неограниченный logon-триггер —
+//! «вход любого пользователя» — непривилегированный пользователь
+//! зарегистрировать не может (Access is denied; инцидент 2026-12-31 на
+//! TV65_01_VNVGRD). Если регистрация задач всё же не удалась
+//! (ограничивающая политика, задачу создал другой пользователь) —
+//! запасной вариант: Run-ключ HKCU (плеер запускается при входе, без
+//! watchdog); `migrate_legacy` повторит попытку при следующем запуске.
+//!
 //! Процессы плеера ищутся по имени образа (`tasklist`), убиваются через
 //! `taskkill` с фильтром «PID не наш» — сам watchdog/restart-процесс имеет то
 //! же имя образа, поэтому исключается по своему PID.
@@ -131,20 +141,57 @@ pub fn restart() -> anyhow::Result<()> {
 
 // ---------- Регистрация/снятие задач автозапуска ----------
 
+/// Как фактически включён автозапуск.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Autostart {
+    /// Штатный режим: задачи `EA-TV-Watchdog` и `EA-TV-Daily-Restart`.
+    Tasks,
+    /// Запасной режим: Run-ключ HKCU — плеер запускается при входе в Windows,
+    /// но watchdog и суточный перезапуск неактивны. Аргумент — причина, по
+    /// которой регистрация задач не удалась (для сообщения пользователю).
+    RunKey(String),
+}
+
 /// Зарегистрировать задачи watchdog'а в планировщике Windows и удалить
 /// legacy Run-ключ (если ещё есть). Вызывается из `--autostart` и из
 /// `migrate_legacy`.
-pub fn install() -> anyhow::Result<()> {
+///
+/// Если регистрация задач не удалась (Access is denied: ограничивающая
+/// политика или задачу создал другой пользователь) — запасной вариант:
+/// Run-ключ HKCU (плеер запускается при входе, без watchdog). При следующем
+/// запуске плеера `migrate_legacy` повторит регистрацию задач — если она
+/// удалась, Run-ключ удалится автоматически.
+pub fn install() -> anyhow::Result<Autostart> {
     #[cfg(windows)]
     {
+        // Логирование: диагностика и предупреждение о запасном режиме уходят
+        // в лог-файл (init идемпотентна — повторный set_global_default игнор.).
+        init_logging();
         let exe = std::env::current_exe()?;
         let exe_str = exe.to_string_lossy().to_string();
-        run_powershell(&register_tasks_script(&exe_str))
-            .map_err(|e| anyhow::anyhow!("не удалось зарегистрировать задачи планировщика: {e}"))?;
-        // Legacy Run-ключ больше не нужен: удаляем (best effort — отсутствие
-        // ключа не ошибка).
-        remove_legacy_run_key();
-        return Ok(());
+        match run_powershell(&register_tasks_script(&exe_str)) {
+            Ok(()) => {
+                // Legacy Run-ключ больше не нужен: удаляем (best effort —
+                // отсутствие ключа не ошибка).
+                remove_legacy_run_key();
+                return Ok(Autostart::Tasks);
+            }
+            Err(task_err) => {
+                log_register_diagnostics();
+                if let Err(run_err) = set_legacy_run_key(&exe_str) {
+                    anyhow::bail!(
+                        "не удалось зарегистрировать задачи планировщика: {task_err}; \
+                         запасной Run-ключ также не записан: {run_err}"
+                    );
+                }
+                tracing::warn!(
+                    "не удалось зарегистрировать задачи планировщика: {task_err} — \
+                     включён запасной автозапуск (Run-ключ HKCU): плеер запускается \
+                     при входе в Windows, watchdog и суточный перезапуск неактивны"
+                );
+                return Ok(Autostart::RunKey(task_err.to_string()));
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -168,8 +215,9 @@ pub fn uninstall() -> anyhow::Result<()> {
 
 /// Миграция с legacy-автозапуска (Run-ключ HKCU) на задачи планировщика.
 /// Вызывается при старте плеера: действует только если legacy-ключ ещё есть —
-/// однократно для установок до этапа 14. При сбое регистрации задач ключ
-/// остаётся — старый механизм автозапуска продолжает работать.
+/// однократно для установок до этапа 14 (и повторяется, если регистрация
+/// задач раньше не удалась). При сбое регистрации задач ключ остаётся —
+/// старый механизм автозапуска продолжает работать.
 pub fn migrate_legacy() {
     #[cfg(windows)]
     {
@@ -177,8 +225,11 @@ pub fn migrate_legacy() {
             return;
         }
         match install() {
-            Ok(()) => tracing::info!(
+            Ok(Autostart::Tasks) => tracing::info!(
                 "миграция автозапуска: задачи {WATCHDOG_TASK} и {DAILY_RESTART_TASK} зарегистрированы, Run-ключ удалён"
+            ),
+            Ok(Autostart::RunKey(reason)) => tracing::warn!(
+                "миграция автозапуска не удалась ({reason}) — Run-ключ остаётся в силе"
             ),
             Err(e) => tracing::warn!("миграция автозапуска не удалась: {e} — Run-ключ остаётся в силе"),
         }
@@ -272,8 +323,73 @@ fn remove_legacy_run_key() {
     }
 }
 
+/// Запасной автозапуск: записать путь к exe (в кавычках) в Run-ключ HKCU —
+/// плеер будет запускаться при входе в Windows. Пишем напрямую через API, а
+/// не `reg add`: reg.exe нестандартно разбирает кавычки в пути (урок v0.8.0).
+/// config.json плеер читает рядом с exe — аргументы не нужны.
+#[cfg(windows)]
+fn set_legacy_run_key(exe: &str) -> anyhow::Result<()> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegSetKeyValueW};
+    let command = format!("\"{exe}\"");
+    // REG_SZ: UTF-16 с завершающим нулём. Подключ в литералах: макрос w!
+    // принимает только строковые литералы.
+    let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            w!("EA-TV"),
+            1, // REG_SZ
+            Some(wide.as_ptr().cast()),
+            (wide.len() * std::mem::size_of::<u16>()) as u32,
+        )
+    };
+    anyhow::ensure!(rc.is_ok(), "не удалось записать Run-ключ (код 0x{:X})", rc.0);
+    Ok(())
+}
+
+/// Диагностика сбоя регистрации задач (вызывается только на пути сбоя):
+/// текущий пользователь, администратор ли он, и существует ли уже задача.
+/// Задача, созданная другим пользователем (например, админом), не
+/// перезаписывается `-Force` — «Access is denied»; эти факты указывают
+/// причину. Пустой вывод команд не критичен — best effort.
+#[cfg(windows)]
+fn log_register_diagnostics() {
+    fn probe(args: &[&str]) -> String {
+        let Ok(out) = Command::new(args[0])
+            .args(&args[1..])
+            .creation_flags(0x0800_0000)
+            .output()
+        else {
+            return "<команда не запустилась>".to_string();
+        };
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+    let user = probe(&["whoami"]);
+    let admin = probe(&[
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    ]);
+    let task_exists = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", WATCHDOG_TASK])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    tracing::warn!(
+        "диагностика регистрации задач: пользователь={user}, администратор={admin}, \
+         задача {WATCHDOG_TASK} уже существует={task_exists}"
+    );
+}
+
 /// Экранировать путь для одинарной кавычки PowerShell (' → '').
-fn escape_ps_single(s: &str) -> String {
+pub(crate) fn escape_ps_single(s: &str) -> String {
     s.replace('\'', "''")
 }
 
@@ -282,20 +398,30 @@ fn escape_ps_single(s: &str) -> String {
 /// регистрации, 3650 дней — фактически бессрочно; после перезагрузки расписание
 /// повторов продолжается). Daily: ежедневно в 04:00; StartWhenAvailable —
 /// пропущенный запуск (ПК был выключен/спал) выполнится при первой возможности.
+///
+/// Обе задачи — для текущего пользователя: явный principal (Interactive —
+/// «запускать только при входе пользователя», без сохранения пароля) и
+/// logon-триггер, ограниченный текущим пользователем (`-User $u`).
+/// Неограниченный logon-триггер («вход любого пользователя») непривилегированный
+/// пользователь зарегистрировать не может — Access is denied (инцидент
+/// 2026-12-31, TV65_01_VNVGRD); ограниченный — регистрируется без elevation.
 fn register_tasks_script(exe: &str) -> String {
     let e = escape_ps_single(exe);
     format!(
         "$ErrorActionPreference = 'Stop'; \
+[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
 $exe = '{e}'; \
 $dir = Split-Path -Parent $exe; \
+$u = [Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+$pr = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited; \
 $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew; \
 $wa = New-ScheduledTaskAction -Execute $exe -Argument '--watchdog' -WorkingDirectory $dir; \
-$wt1 = New-ScheduledTaskTrigger -AtLogOn; \
+$wt1 = New-ScheduledTaskTrigger -AtLogOn -User $u; \
 $wt2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650); \
-Register-ScheduledTask -TaskName '{wd}' -Action $wa -Trigger $wt1,$wt2 -Settings $s -Force -Description 'EA-TV: watchdog плеера, проверка каждую минуту' | Out-Null; \
+Register-ScheduledTask -TaskName '{wd}' -Action $wa -Trigger $wt1,$wt2 -Settings $s -Principal $pr -Force -Description 'EA-TV: watchdog плеера, проверка каждую минуту' | Out-Null; \
 $ra = New-ScheduledTaskAction -Execute $exe -Argument '--restart' -WorkingDirectory $dir; \
 $rt = New-ScheduledTaskTrigger -Daily -At '{at}'; \
-Register-ScheduledTask -TaskName '{rd}' -Action $ra -Trigger $rt -Settings $s -Force -Description 'EA-TV: суточный плановый перезапуск плеера' | Out-Null",
+Register-ScheduledTask -TaskName '{rd}' -Action $ra -Trigger $rt -Settings $s -Principal $pr -Force -Description 'EA-TV: суточный плановый перезапуск плеера' | Out-Null",
         wd = WATCHDOG_TASK,
         rd = DAILY_RESTART_TASK,
         at = DAILY_RESTART_AT,
@@ -305,7 +431,8 @@ Register-ScheduledTask -TaskName '{rd}' -Action $ra -Trigger $rt -Settings $s -F
 /// Скрипт снятия обеих задач (отсутствующая задача — не ошибка).
 fn unregister_tasks_script() -> String {
     format!(
-        "Unregister-ScheduledTask -TaskName '{wd}' -Confirm:$false -ErrorAction SilentlyContinue; \
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+Unregister-ScheduledTask -TaskName '{wd}' -Confirm:$false -ErrorAction SilentlyContinue; \
 Unregister-ScheduledTask -TaskName '{rd}' -Confirm:$false -ErrorAction SilentlyContinue",
         wd = WATCHDOG_TASK,
         rd = DAILY_RESTART_TASK,
@@ -313,9 +440,13 @@ Unregister-ScheduledTask -TaskName '{rd}' -Confirm:$false -ErrorAction SilentlyC
 }
 
 /// Выполнить PowerShell-скрипт регистрации/снятия задач (без окна).
+/// Вывод захватываем и включаем в ошибку: текст сбоя Register-ScheduledTask
+/// (например, «Access is denied») попадает в лог плеера и в сообщение
+/// установщика — без него причина была видна только при перехвате stderr
+/// лончером.
 #[cfg(windows)]
 fn run_powershell(script: &str) -> anyhow::Result<()> {
-    let status = Command::new("powershell.exe")
+    let out = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -325,11 +456,12 @@ fn run_powershell(script: &str) -> anyhow::Result<()> {
             script,
         ])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .status()?;
+        .output()?;
     anyhow::ensure!(
-        status.success(),
-        "скрипт планировщика завершился с ошибкой (код {:?})",
-        status.code()
+        out.status.success(),
+        "скрипт планировщика завершился с ошибкой (код {:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(())
 }
@@ -387,6 +519,21 @@ mod tests {
         // Одиночные кавычки пути экранированы удвоением.
         let s2 = register_tasks_script(r"C:\pa'th\ea-tv-player.exe");
         assert!(s2.contains(r"C:\pa''th\ea-tv-player.exe"));
+    }
+
+    #[test]
+    fn register_script_scopes_tasks_to_current_user() {
+        // Регрессия (инцидент 2026-12-31, TV65_01_VNVGRD): logon-триггер без
+        // -User означает «вход любого пользователя», и непривилегированный
+        // пользователь не может его зарегистрировать — Access is denied
+        // (0x80070005). Триггер должен быть ограничен текущим пользователем,
+        // principal — явным (Interactive, без сохранения пароля).
+        let s = register_tasks_script(r"C:\apps\ea-tv-player.exe");
+        assert!(s.contains("$u = [Security.Principal.WindowsIdentity]::GetCurrent().Name"));
+        assert!(s.contains("New-ScheduledTaskTrigger -AtLogOn -User $u"));
+        assert!(s.contains("New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited"));
+        // Principal передан обеим задачам.
+        assert_eq!(s.matches("-Principal $pr").count(), 2);
     }
 
     #[test]

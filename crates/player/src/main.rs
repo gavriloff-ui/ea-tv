@@ -240,12 +240,19 @@ fn main() -> anyhow::Result<()> {
 
     match args.first().map(String::as_str) {
         Some("--autostart") => {
-            watchdog::install()?;
-            println!(
-                "Автозапуск включён: задачи {} и {} в планировщике Windows (legacy Run-ключ удалён)",
-                watchdog::WATCHDOG_TASK,
-                watchdog::DAILY_RESTART_TASK
-            );
+            match watchdog::install()? {
+                watchdog::Autostart::Tasks => println!(
+                    "Автозапуск включён: задачи {} и {} в планировщике Windows (legacy Run-ключ удалён)",
+                    watchdog::WATCHDOG_TASK,
+                    watchdog::DAILY_RESTART_TASK
+                ),
+                watchdog::Autostart::RunKey(reason) => println!(
+                    "ВНИМАНИЕ: не удалось зарегистрировать задачи планировщика: {reason}. \
+                     Включён запасной автозапуск (Run-ключ HKCU): плеер будет запускаться \
+                     при входе в Windows; watchdog и суточный перезапуск неактивны. \
+                     Регистрация задач повторится автоматически при следующем запуске плеера."
+                ),
+            }
             return Ok(());
         }
         Some("--no-autostart") => {
