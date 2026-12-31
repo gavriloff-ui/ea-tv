@@ -7,6 +7,7 @@ mod api;
 mod db;
 mod installer;
 mod media;
+mod uninstall;
 mod update;
 
 use std::path::PathBuf;
@@ -138,9 +139,14 @@ async fn main() {
             get(api::get_playlist).put(api::update_playlist).delete(api::delete_playlist),
         )
         .route("/api/playlists/{id}/duplicate", axum::routing::post(api::duplicate_playlist))
+        // Плейлист по умолчанию (этап 16): новым устройствам назначается он.
+        .route("/api/playlists/{id}/default", axum::routing::put(api::set_playlist_default))
         // Устройства и плеер
         .route("/api/devices", get(api::list_devices))
-        .route("/api/devices/{id}", put(api::update_device))
+        .route(
+            "/api/devices/{id}",
+            put(api::update_device).delete(api::delete_device),
+        )
         .route("/api/devices/{id}/playlist", axum::routing::put(api::assign_playlist))
         .route("/api/devices/{id}/schedule", axum::routing::put(api::set_schedule))
         .route("/api/devices/{id}/command", axum::routing::post(api::send_command))
@@ -163,8 +169,10 @@ async fn main() {
         // набора (версия/размер/готовность) и сам инсталлятор Microsoft.
         .route("/api/updates/webview2/info", get(update::webview2_info_handler))
         .route("/api/updates/webview2", get(update::webview2_file_handler))
-        // Launcher установки клиентского плеера (.cmd со встроенным адресом).
+        // Launcher установки клиентского плеера (.ps1 с адресом сервера внутри).
         .route("/api/installer", get(installer::handler))
+        // Скрипт полного удаления плеера с ТВ-ПК (тест циклов чистой установки).
+        .route("/api/uninstaller", get(uninstall::handler))
         // Дашборд (статика из бинарника)
         .route("/style.css", get(asset))
         .route("/app.js", get(asset))

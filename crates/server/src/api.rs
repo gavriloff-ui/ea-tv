@@ -448,6 +448,7 @@ pub async fn get_media_file(
 struct PlaylistRow {
     id: i64,
     name: String,
+    is_default: i64,
     device_count: i64,
     item_count: i64,
     total_duration: Option<f64>,
@@ -458,6 +459,7 @@ impl From<PlaylistRow> for Playlist {
         Self {
             id: r.id,
             name: r.name,
+            is_default: r.is_default != 0,
             device_count: r.device_count,
             item_count: r.item_count,
             total_duration: r.total_duration,
@@ -467,7 +469,7 @@ impl From<PlaylistRow> for Playlist {
 
 /// Выборка плейлиста со счётчиками: устройства, ролики, суммарная
 /// длительность очереди. Используется везде, где отдаётся Playlist.
-const PLAYLIST_SELECT: &str = "SELECT p.id, p.name, \
+const PLAYLIST_SELECT: &str = "SELECT p.id, p.name, p.is_default, \
      (SELECT COUNT(*) FROM devices d WHERE d.playlist_id = p.id) AS device_count, \
      (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) AS item_count, \
      (SELECT SUM(m.duration) FROM playlist_items pi \
@@ -515,6 +517,9 @@ pub async fn list_playlists(
 }
 
 /// POST /api/playlists
+///
+/// Первый созданный плейлист помечается плейлистом по умолчанию (этап 16):
+/// новым устройствам он назначается при регистрации.
 pub async fn create_playlist(
     State(state): State<AppState>,
     Json(body): Json<CreatePlaylist>,
@@ -523,12 +528,27 @@ pub async fn create_playlist(
     if name.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "пустое имя плейлиста".into()));
     }
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     let (id,): (i64,) =
         sqlx::query_as("INSERT INTO playlists (name) VALUES (?) RETURNING id")
             .bind(name)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(internal)?;
+    // Единственный в базе плейлист = первый созданный → по умолчанию.
+    let count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM playlists")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+    if count.0 == 1 {
+        sqlx::query("UPDATE playlists SET is_default = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
     let playlist = fetch_playlist(&state.pool, id).await?;
     Ok((StatusCode::CREATED, Json(playlist)))
 }
@@ -607,6 +627,10 @@ pub async fn update_playlist(
 }
 
 /// DELETE /api/playlists/:id
+///
+/// Если после удаления остался единственный плейлист и он не помечен —
+/// помечаем его плейлистом по умолчанию (этап 16): новым устройствам
+/// всё равно некуда назначаться.
 pub async fn delete_playlist(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -624,15 +648,66 @@ pub async fn delete_playlist(
             format!("плейлист назначен устройствам ({} шт.)", refs.0),
         ));
     }
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     let res = sqlx::query("DELETE FROM playlists WHERE id = ?")
         .bind(id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
     if res.rows_affected() == 0 {
         return Err((StatusCode::NOT_FOUND, "плейлист не найден".into()));
     }
+    let remaining: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM playlists")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+    if remaining.0 == 1 {
+        sqlx::query("UPDATE playlists SET is_default = 1 WHERE is_default = 0")
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// PUT /api/playlists/:id/default — пометить плейлист плейлистом по умолчанию
+/// (или снять пометку). По умолчанию на сервере может быть только один:
+/// установка снимает пометку со всех остальных. Снятая пометка восстанавливается
+/// автоматически, если плейлист остаётся единственным (см. delete_playlist).
+#[derive(Deserialize)]
+pub struct SetPlaylistDefault {
+    pub is_default: bool,
+}
+
+pub async fn set_playlist_default(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<SetPlaylistDefault>,
+) -> Result<Json<Playlist>, ApiError> {
+    fetch_playlist(&state.pool, id).await?; // 404, если плейлиста нет
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    if body.is_default {
+        sqlx::query("UPDATE playlists SET is_default = 0")
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        sqlx::query("UPDATE playlists SET is_default = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    } else {
+        sqlx::query("UPDATE playlists SET is_default = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
+    let playlist = fetch_playlist(&state.pool, id).await?;
+    Ok(Json(playlist))
 }
 
 /// POST /api/playlists/:id/duplicate — копия плейлиста вместе с очередью.
@@ -760,10 +835,23 @@ impl From<DeviceRow> for Device {
     }
 }
 
-/// Регистрация/обновление плеера: новое устройство получает имя-заготовку
-/// (или имя из heartbeat — его задаёт установщик плеера), существующее —
-/// только обновляем ip и last_seen (имя на дашборде могут переименовать
-/// вручную, heartbeat его не перетирает).
+/// Имя-заготовка для устройства, зарегистрированного до получения имени
+/// (первый запрос /api/player/state имени не передаёт — он приходит позже,
+/// в heartbeat).
+fn placeholder_name(id: &str) -> String {
+    format!("Плеер-{}", &id.chars().take(8).collect::<String>())
+}
+
+/// Регистрация/обновление плеера: новое устройство получает имя из heartbeat
+/// (его задаёт установщик плеера) или имя-заготовку «Плеер-XXXXXXXX»;
+/// существующее — только обновляем ip и last_seen (имя на дашборде могут
+/// переименовать вручную, heartbeat его не перетирает). Исключение: имя-
+/// заготовка (создана первым запросом /api/player/state, до heartbeat)
+/// заменяется настоящим именем плеера — иначе на дашборде навсегда оставалось
+/// «Плеер-XXXXXXXX» вместо имени из config.json (инцидент 2026-12-31).
+///
+/// Новому устройству сразу назначается плейлист по умолчанию (этап 16),
+/// если он помечен; повторный heartbeat назначение не меняет.
 async fn upsert_device(
     pool: &SqlitePool,
     id: &str,
@@ -771,16 +859,32 @@ async fn upsert_device(
     name: Option<&str>,
 ) -> Result<(), ApiError> {
     let now = chrono::Utc::now().to_rfc3339();
-    // Имя из плеера: обрезаем пустое/длинное; для новой записи — оно, иначе заготовка.
+    // Имя из плеера: обрезаем пустое/длинное.
     let clean = name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect::<String>());
-    let display =
-        clean.unwrap_or_else(|| format!("Плеер-{}", &id.chars().take(8).collect::<String>()));
+    // Существующее имя вручную заданное не трогаем; заготовку — заменяем.
+    let current: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM devices WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    let display = match current {
+        None => clean.unwrap_or_else(|| placeholder_name(id)),
+        Some((n,)) => {
+            if n == placeholder_name(id) {
+                clean.unwrap_or(n)
+            } else {
+                n
+            }
+        }
+    };
     sqlx::query(
-        "INSERT INTO devices (id, name, ip, last_seen, status) VALUES (?, ?, ?, ?, 'idle')
-         ON CONFLICT(id) DO UPDATE SET ip = excluded.ip, last_seen = excluded.last_seen",
+        "INSERT INTO devices (id, name, ip, playlist_id, last_seen, status)
+         VALUES (?, ?, ?, (SELECT id FROM playlists WHERE is_default = 1), ?, 'idle')
+         ON CONFLICT(id) DO UPDATE SET ip = excluded.ip, last_seen = excluded.last_seen, name = excluded.name",
     )
     .bind(id)
     .bind(display)
@@ -888,6 +992,49 @@ pub async fn update_device(
     }
     let row = fetch_device_row(&state.pool, &id).await?;
     Ok(Json(row.into()))
+}
+
+/// DELETE /api/devices/{id} — удалить устройство с сервера (этап 16).
+/// Нужно для циклов тестовой установки: переустановка плеера после полной
+/// очистки генерирует новый device_id, а старая запись оставалась бы на
+/// дашборде навсегда. Удаляет расписание, команды и файл скриншота.
+pub async fn delete_device(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM devices WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "устройство не найдено".into()));
+    }
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    sqlx::query("DELETE FROM device_schedules WHERE device_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("DELETE FROM commands WHERE device_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("DELETE FROM devices WHERE id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    // Файл скриншота — вне базы; имя экранировано как при сохранении.
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let _ = tokio::fs::remove_file(state.data_dir.join("screenshots").join(format!("{safe_id}.bmp"))).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -1252,6 +1399,146 @@ mod tests {
         assert_eq!(items[0].size, 111);
         assert_eq!(items[1].media_id, m2);
         assert_eq!(items[1].size, 222);
+
+        drop(pool);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn temp_data_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "ea-tv-api-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ))
+    }
+
+    /// Этап 16: имя-заготовка «Плеер-XXXXXXXX» заменяется настоящим именем
+    /// из heartbeat; имя, изменённое вручную на дашборде, не перетирается.
+    #[tokio::test]
+    async fn upsert_device_placeholder_replaced_by_name() {
+        let dir = temp_data_dir();
+        let pool = db::open(&dir).await.expect("открыть базу");
+        let id = "abc12345-ffff";
+
+        // Первый запрос плеера (/api/player/state): имени нет → заготовка.
+        super::upsert_device(&pool, id, Some("10.0.0.5"), None)
+            .await
+            .expect("регистрация");
+        let (name,): (String,) = sqlx::query_as("SELECT name FROM devices WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("устройство");
+        assert_eq!(name, "Плеер-abc12345");
+
+        // Heartbeat с именем: заготовка заменена (инцидент 2026-12-31: на
+        // дашборде навсегда оставалось «Плеер-XXXXXXXX»).
+        super::upsert_device(&pool, id, Some("10.0.0.5"), Some("TV65_01_VNVGRD"))
+            .await
+            .expect("heartbeat");
+        let (name,): (String,) = sqlx::query_as("SELECT name FROM devices WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("устройство");
+        assert_eq!(name, "TV65_01_VNVGRD");
+
+        // Ручное переименование на дашборде: heartbeat не перетирает.
+        sqlx::query("UPDATE devices SET name = '65' WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("переименование");
+        super::upsert_device(&pool, id, Some("10.0.0.5"), Some("TV65_01_VNVGRD"))
+            .await
+            .expect("heartbeat");
+        let (name,): (String,) = sqlx::query_as("SELECT name FROM devices WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("устройство");
+        assert_eq!(name, "65");
+
+        drop(pool);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Этап 16: новому устройству сразу назначается плейлист по умолчанию;
+    /// DELETE /api/devices/{id} убирает запись, расписание и команды.
+    #[tokio::test]
+    async fn upsert_device_default_playlist_and_delete_device() {
+        let dir = temp_data_dir();
+        let pool = db::open(&dir).await.expect("открыть базу");
+        let (pl,): (i64,) =
+            sqlx::query_as("INSERT INTO playlists (name) VALUES ('основной') RETURNING id")
+                .fetch_one(&pool)
+                .await
+                .expect("плейлист");
+        sqlx::query("UPDATE playlists SET is_default = 1 WHERE id = ?")
+            .bind(pl)
+            .execute(&pool)
+            .await
+            .expect("пометка");
+
+        let id = "new-dev-1";
+        super::upsert_device(&pool, id, Some("10.0.0.9"), Some("ТВ-гость"))
+            .await
+            .expect("регистрация");
+        let (pid,): (Option<i64>,) =
+            sqlx::query_as("SELECT playlist_id FROM devices WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("устройство");
+        assert_eq!(pid, Some(pl));
+
+        // Связанные записи для проверки удаления.
+        sqlx::query("INSERT INTO device_schedules (device_id, wake_time, sleep_time, days) VALUES (?, '08:00', '23:00', 127)")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("расписание");
+        sqlx::query("INSERT INTO commands (device_id, command, status, created_at) VALUES (?, '{}', 'pending', '2026-01-01T00:00:00Z')")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("команда");
+
+        let st = super::AppState {
+            pool: pool.clone(),
+            data_dir: dir.clone(),
+            port: 0,
+        };
+        let code = super::delete_device(
+            axum::extract::State(st),
+            axum::extract::Path(id.to_string()),
+        )
+        .await
+        .expect("удаление");
+        assert_eq!(code, axum::http::StatusCode::NO_CONTENT);
+        let left: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM devices WHERE id = ?").bind(id).fetch_one(&pool).await.expect("проверка");
+        assert_eq!(left.0, 0);
+        let left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM device_schedules WHERE device_id = ?")
+            .bind(id).fetch_one(&pool).await.expect("проверка");
+        assert_eq!(left.0, 0);
+        let left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM commands WHERE device_id = ?")
+            .bind(id).fetch_one(&pool).await.expect("проверка");
+        assert_eq!(left.0, 0);
+
+        // Несуществующее устройство → 404.
+        let st = super::AppState {
+            pool: pool.clone(),
+            data_dir: dir.clone(),
+            port: 0,
+        };
+        let err = super::delete_device(
+            axum::extract::State(st),
+            axum::extract::Path("нет-такого".to_string()),
+        )
+        .await
+        .expect_err("404");
+        assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
 
         drop(pool);
         std::fs::remove_dir_all(&dir).ok();

@@ -168,17 +168,18 @@ async function refreshDevices() {
         });
         return b;
       };
+      const sleepBtn = mkBtn("🌙", "Уснуть", { type: "sleep" });
       ctrl.append(
         mkBtn("⏸", "Пауза", { type: "pause" }),
         mkBtn("▶", "Играть", { type: "play" }),
         mkBtn("⏭", "Следующий ролик", { type: "next" }),
         mkBtn("⟳", "Перезагрузка", { type: "reload" }),
         mkBtn("📷", "Снимок экрана", { type: "screenshot" }),
-        mkBtn("🌙", "Уснуть", { type: "sleep" }),
+        sleepBtn,
       );
       // Сон — необратимая команда (ПК не ответит на пульт до пробуждения) —
       // спрашиваем подтверждение.
-      ctrl.lastChild.addEventListener("click", async (ev) => {
+      sleepBtn.addEventListener("click", async (ev) => {
         ev.stopImmediatePropagation();
         if (!(await askConfirm(`Уснуть «${d.name}»? Пробуждение — по расписанию или кнопкой питания.`, "Уснуть"))) return;
         try {
@@ -192,6 +193,24 @@ async function refreshDevices() {
           toast(e.message, true);
         }
       }, true);
+      // Удаление устройства с сервера: при чистых переустановках плеер
+      // регистрируется с новым device_id, старая запись иначе остаётся
+      // на дашборде навсегда.
+      const delBtn = document.createElement("button");
+      delBtn.className = "icon danger";
+      delBtn.textContent = "🗑";
+      delBtn.title = "Удалить устройство с сервера (запись, расписание, команды)";
+      delBtn.addEventListener("click", async () => {
+        if (!(await askConfirm(`Удалить «${d.name}» с сервера? Расписание и история команд тоже будут стёрты.`, "Удалить"))) return;
+        try {
+          await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: "DELETE" });
+          toast("Устройство удалено");
+          refreshDevices();
+        } catch (e) {
+          toast(e.message, true);
+        }
+      });
+      ctrl.append(delBtn);
 
       // Время работы плеера (секунды из heartbeat); оффлайн — замораживаем
       // последнее известное значение.
@@ -1436,7 +1455,33 @@ async function refreshPlaylists() {
       if (p.device_count > 0) bits.push(`📺 ${p.device_count}`);
       meta.textContent = bits.join(" · ");
 
-      li.append(name, meta);
+      // Плейлист по умолчанию: новым устройствам назначается он при
+      // регистрации. Звезда переключает пометку (по умолчанию может быть
+      // только один — установка снимает её с остальных).
+      const star = document.createElement("button");
+      star.className = "icon pl-default" + (p.is_default ? " on" : "");
+      star.textContent = p.is_default ? "★" : "☆";
+      star.title = p.is_default
+        ? "Плейлист по умолчанию — новым устройствам назначается он. Клик — снять пометку."
+        : "Сделать плейлистом по умолчанию — новым устройствам будет назначен он.";
+      star.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        try {
+          await api(`/api/playlists/${p.id}/default`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_default: !p.is_default }),
+          });
+          toast(p.is_default
+            ? "Пометка снята"
+            : `«${p.name}» — плейлист по умолчанию: новым устройствам будет назначен он`);
+          refreshPlaylists();
+        } catch (e) {
+          toast(e.message, true);
+        }
+      });
+
+      li.append(star, name, meta);
       li.addEventListener("click", () => {
         if (!name.isContentEditable) openPlaylist(p.id);
       });
@@ -1974,6 +2019,11 @@ $("#check-btn").addEventListener("click", async () => {
 // адресом — скачать и запустить на чистом ТВ-ПК ПКМ → «Запустить с помощью PowerShell».
 $("#player-installer").addEventListener("click", () => {
   location.href = "/api/installer";
+});
+
+// Скрипт полного удаления плеера с ТВ-ПК (тест циклов чистой установки).
+$("#player-uninstaller").addEventListener("click", () => {
+  location.href = "/api/uninstaller";
 });
 
 refreshUpdate();

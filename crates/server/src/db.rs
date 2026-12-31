@@ -112,5 +112,24 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
             .execute(&pool)
             .await?;
     }
+    // Миграция: плейлист по умолчанию (v0.11.0, этап 16) — новым устройствам
+    // назначается при регистрации. У существующих баз по умолчанию помечаем
+    // самый старый плейлист (первый созданный); только один раз — при добавлении
+    // колонки (дальше пометкой управляет пользователь).
+    let has_col: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM pragma_table_info('playlists') WHERE name = 'is_default'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    if has_col.0 == 0 {
+        sqlx::query("ALTER TABLE playlists ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "UPDATE playlists SET is_default = 1 WHERE id = (SELECT MIN(id) FROM playlists)",
+        )
+        .execute(&pool)
+        .await?;
+    }
     Ok(pool)
 }
