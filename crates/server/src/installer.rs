@@ -5,11 +5,16 @@
 //! ПКМ по файлу → «Запустить с помощью PowerShell» (встроенное меню
 //! ставит ExecutionPolicy Bypass в области процесса; права администратора
 //! не нужны):
-//!   1. спрашивает имя устройства (по умолчанию — hostname, можно изменить);
-//!   2. качает последний плеерный exe с сервера (`/api/updates/player`;
+//!   1. проверяет наличие и версию Microsoft Edge WebView2 Runtime (реестр
+//!      HKLM/HKCU); если нет или версия меньше поставляемой — скачивает
+//!      инсталлятор с сервера (`/api/updates/webview2`; сервер хостит
+//!      официальный оффлайн-инсталлятор Microsoft — на ТВ-ПК интернета нет)
+//!      и ставит его (без elevation — per-user), и только потом идёт к плееру;
+//!   2. спрашивает имя устройства (по умолчанию — hostname, можно изменить);
+//!   3. качает последний плеерный exe с сервера (`/api/updates/player`;
 //!      сервер — хаб обновлений в ЛВС, на GitHub плееры не ходят);
-//!   3. пишет `config.json` (`server`, `name`, сохраняет `device_id`);
-//!   4. регистрирует автозапуск (`--autostart` плеера: задачи планировщика
+//!   4. пишет `config.json` (`server`, `name`, сохраняет `device_id`);
+//!   5. регистрирует автозапуск (`--autostart` плеера: задачи планировщика
 //!      Windows `EA-TV-Watchdog` и `EA-TV-Daily-Restart`, этап 14) и запускает
 //!      плеер — тот отправляет `name` в heartbeat, устройство появляется
 //!      на дашборде с этим именем.
@@ -86,16 +91,27 @@ fn host_fallback(headers: &HeaderMap) -> Option<String> {
 /// `&` НЕ ждёт его завершения (регрессия v0.9.0: `$LASTEXITCODE` оставался
 /// незаданным, и установка всегда «падала» на регистрации автозапуска).
 ///
-/// Диагностика (v0.9.2): проверка наличия WebView2 Runtime по реестру
-/// (предупреждение — установка продолжается, плеер поднимет watchdog) и
+/// Диагностика (v0.9.2): проверка наличия WebView2 Runtime по реестру и
 /// подсказка для кода выхода 0xC0000135 (STATUS_DLL_NOT_FOUND: на ПК нет
-/// VC++ Redistributable; плеер v0.9.2+ собран с встроенным CRT).
+/// VC++ Redistributable; плеер v0.9.2+ собран с встроенным CRT). С v0.10.0
+/// проверка дополнена установкой Runtime с сервера (см. ниже).
 ///
 /// v0.9.3: файлы вывода плеера читаются явно как UTF-8 (Get-Content по
 /// умолчанию трактует файл как ANSI — кириллица в ошибке превращалась в
 /// mojibake); вывод autostart показывается и при успехе — если плеер
 /// включил запасной автозапуск (Run-ключ вместо задач), предупреждение
 /// видно пользователю.
+///
+/// v0.10.0: проверка наличия и версии WebView2 Runtime ПЕРЕД установкой
+/// плеера. Поставляемая версия берётся с сервера (`/api/updates/webview2/info`);
+/// если Runtime нет или он старше поставляемого — скачивание инсталлятора с
+/// сервера (`/api/updates/webview2`; ТВ-ПК без интернета — сервер хостит
+/// официальный оффлайн-инсталлятор Microsoft) и установка `/silent /install`
+/// без elevation (per-user), перепроверка по реестру, и только потом плеер.
+/// Инсталлятор не поставить и Runtime нет вовсе — остановка с ошибкой; есть
+/// старый Runtime — предупреждение и продолжение. Версии Runtime сравниваются
+/// покомпонентно (Compare-VersionStrings); учитываются HKLM (per-machine, на
+/// 64-битных системах под WOW6432Node) и HKCU (per-user).
 const PS1_TEMPLATE: &str = r#"# ============================================================
 #  EA-TV - клиентский установщик плеера (сгенерирован сервером).
 #  Сервер: __SERVER__
@@ -103,6 +119,46 @@ const PS1_TEMPLATE: &str = r#"# ================================================
 #  Права администратора не нужны.
 # ============================================================
 $ErrorActionPreference = 'Stop'
+
+# Сравнение двух точечных версий: 1 если A > B, -1 если A < B, 0 если равны.
+# Компоненты, не распознанные как целые числа, считаются нулём.
+function Compare-VersionStrings {
+    param([string]$A, [string]$B)
+    $pa = $A.Split('.')
+    $pb = $B.Split('.')
+    $n = [Math]::Max($pa.Count, $pb.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $x = 0; $y = 0
+        if ($i -lt $pa.Count) { [void][int]::TryParse($pa[$i], [ref]$x) }
+        if ($i -lt $pb.Count) { [void][int]::TryParse($pb[$i], [ref]$y) }
+        if ($x -gt $y) { return 1 }
+        if ($x -lt $y) { return -1 }
+    }
+    return 0
+}
+
+# Версия установленного WebView2 Runtime: максимум pv из реестра.
+# per-machine Runtime - HKLM (на 64-битных системах ключ лежит под
+# WOW6432Node), per-user - HKCU (установка без прав администратора ставит
+# именно его). pv = 0.0.0.0 или пустое значение = Runtime не установлен.
+# Проверка реестра не требует прав администратора.
+function Get-Wv2InstalledVersion {
+    $guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $paths = @(
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$guid",
+        "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$guid",
+        "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$guid"
+    )
+    $best = $null
+    foreach ($p in $paths) {
+        if (-not (Test-Path $p)) { continue }
+        $pv = (Get-ItemProperty -Path $p -Name pv -ErrorAction SilentlyContinue).pv
+        if (-not $pv -or $pv -eq '0.0.0.0') { continue }
+        if (-not $best -or (Compare-VersionStrings $pv $best) -gt 0) { $best = $pv }
+    }
+    $best
+}
+
 try {
     $Server = '__SERVER__'
 
@@ -112,26 +168,114 @@ try {
     Write-Host ''
 
     # WebView2 Runtime нужен плееру для отрисовки интерфейса; на чистом
-    # Windows (особенно Server) его может не быть. Проверка по реестру -
-    # права администратора не нужны. Если нет - предупреждаем, но установку
-    # продолжаем: задача watchdog поднимет плеер сама, как только Runtime
-    # появится (раз в минуту).
-    $wv2Guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-    $wv2 = @('HKLM:\SOFTWARE\WOW6432Node', 'HKLM:\SOFTWARE') |
-        ForEach-Object { "$_\Microsoft\EdgeUpdate\Clients\$wv2Guid" } |
-        Where-Object { Test-Path $_ } |
-        Get-ItemProperty -ErrorAction SilentlyContinue |
-        Where-Object { $_.pv } |
-        Select-Object -First 1
-    if (-not $wv2) {
-        Write-Host ''
-        Write-Host 'ВНИМАНИЕ: не найден Microsoft Edge WebView2 Runtime - он нужен' -ForegroundColor Yellow
-        Write-Host 'плееру для отображения интерфейса. Установите его (нужны интернет' -ForegroundColor Yellow
-        Write-Host 'и права администратора):' -ForegroundColor Yellow
-        Write-Host 'https://developer.microsoft.com/ru-ru/microsoft-edge/webview2/' -ForegroundColor Yellow
-        Write-Host '(кнопка Evergreen Bootstrapper). Установка продолжается: после' -ForegroundColor Yellow
-        Write-Host 'установки Runtime плеер запустится сам в течение минуты - если' -ForegroundColor Yellow
-        Write-Host 'регистрация автозапуска пройдёт без ошибок (см. вывод ниже).' -ForegroundColor Yellow
+    # Windows (особенно Server) его может не быть. ТВ-ПК без интернета:
+    # сервер хостит официальный инсталлятор Microsoft (Evergreen Standalone
+    # Installer) и сообщает поставляемую версию (/api/updates/webview2/info).
+    # Нет Runtime или он старше поставляемого - сначала ставим его (без прав
+    # администратора - per-user), и только потом скачиваем плеер.
+    $wv2Info = $null
+    try {
+        $wv2Info = Invoke-RestMethod -Uri "$Server/api/updates/webview2/info" -TimeoutSec 30
+    } catch {
+        Write-Host 'ВНИМАНИЕ: не удалось получить сведения о WebView2 Runtime с сервера' -ForegroundColor Yellow
+        Write-Host "- проверка версии пропущена: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+
+    if ($wv2Info -and $wv2Info.version) {
+        $installed = Get-Wv2InstalledVersion
+        $needInstall = $true
+        if ($installed) {
+            if ((Compare-VersionStrings $installed $wv2Info.version) -ge 0) {
+                $needInstall = $false
+                Write-Host "WebView2 Runtime: $installed (не ниже поставляемой $($wv2Info.version)) - OK"
+            } else {
+                Write-Host "WebView2 Runtime: $installed - старше поставляемой $($wv2Info.version), обновляю"
+            }
+        } else {
+            Write-Host 'WebView2 Runtime не найден - буду ставить с сервера'
+        }
+
+        if ($needInstall) {
+            if (-not $wv2Info.ready) {
+                # Сервер ещё не скачал инсталлятор (качает в фоне после своего
+                # обновления) - подождём до 5 минут, опрашивая сервер.
+                Write-Host 'Сервер ещё не выложил инсталлятор - жду (до 5 минут)...' -ForegroundColor Yellow
+                for ($i = 0; $i -lt 20 -and -not $wv2Info.ready; $i++) {
+                    Start-Sleep -Seconds 15
+                    try {
+                        $wv2Info = Invoke-RestMethod -Uri "$Server/api/updates/webview2/info" -TimeoutSec 30
+                    } catch { break }
+                }
+            }
+            if ($wv2Info.ready) {
+                try {
+                    $installer = Join-Path $env:TEMP 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+                    # Ранее скачанный инсталлятор того же размера переиспользуем
+                    # (экономия ~295 МБ трафика при повторных запусках).
+                    $needDownload = $true
+                    if ((Test-Path $installer) -and $wv2Info.size -and (Get-Item $installer).Length -eq $wv2Info.size) {
+                        Write-Host 'Использую ранее скачанный инсталлятор'
+                        $needDownload = $false
+                    }
+                    if ($needDownload) {
+                        Write-Host 'Скачиваю инсталлятор WebView2 Runtime с сервера (около 295 МБ)...'
+                        $tmpWv2 = "$installer.part"
+                        Remove-Item $tmpWv2 -ErrorAction SilentlyContinue
+                        $prevProgress = $ProgressPreference
+                        $ProgressPreference = 'SilentlyContinue'
+                        try {
+                            Invoke-WebRequest -Uri "$Server/api/updates/webview2" -OutFile $tmpWv2 -UseBasicParsing -TimeoutSec 1800
+                        } catch {
+                            $ProgressPreference = $prevProgress
+                            Remove-Item $tmpWv2 -ErrorAction SilentlyContinue
+                            throw "Не удалось скачать инсталлятор: $($_.Exception.Message)"
+                        }
+                        $ProgressPreference = $prevProgress
+                        if (-not (Test-Path $tmpWv2)) { throw 'Файл инсталлятора не скачан' }
+                        if ($wv2Info.size -and (Get-Item $tmpWv2).Length -ne $wv2Info.size) {
+                            throw "Размер скачанного файла не совпал с серверным (ожидалось $($wv2Info.size) байт)"
+                        }
+                        Move-Item $tmpWv2 $installer -Force
+                    }
+                    # Тихая установка без elevation: per-user (HKCU), права
+                    # администратора не нужны (официальный сценарий Microsoft).
+                    Write-Host 'Устанавливаю WebView2 Runtime (без прав администратора)...'
+                    $p = Start-Process -FilePath $installer -ArgumentList '/silent', '/install' -NoNewWindow -Wait -PassThru
+                    # 3010 (ERROR_SUCCESS_REBOOT_REQUIRED) - установлено, нужна
+                    # перезагрузка: это не ошибка установки.
+                    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+                        throw "Инсталлятор вернул код выхода $($p.ExitCode)"
+                    }
+                    # Инсталлятор может завершиться раньше записи в реестр -
+                    # подождём появления Runtime (до 60 секунд).
+                    $after = $null
+                    for ($i = 0; $i -lt 12 -and -not $after; $i++) {
+                        $after = Get-Wv2InstalledVersion
+                        if (-not $after) { Start-Sleep -Seconds 5 }
+                    }
+                    if (-not $after) {
+                        throw 'Runtime не появился в реестре после установки'
+                    }
+                    Write-Host "WebView2 Runtime установлен: $after"
+                    if ((Compare-VersionStrings $after $wv2Info.version) -lt 0) {
+                        Write-Host "Замечание: установленная версия ($after) ниже поставляемой сервером ($($wv2Info.version)) - продолжаю, плеер должен работать." -ForegroundColor Yellow
+                    }
+                } catch {
+                    if ($installed) {
+                        # Старый Runtime уже есть - плеер может работать и на нём;
+                        # предупреждаем и продолжаем установку.
+                        Write-Host "ВНИМАНИЕ: не удалось поставить более новый Runtime ($($_.Exception.Message))" -ForegroundColor Yellow
+                        Write-Host "Продолжаю с существующей версией $installed." -ForegroundColor Yellow
+                    } else {
+                        throw "Не удалось установить WebView2 Runtime: $($_.Exception.Message). Плееру он нужен - устраните причину и повторите установку."
+                    }
+                }
+            } elseif ($installed) {
+                Write-Host 'ВНИМАНИЕ: сервер не выложил инсталлятор, но Runtime уже установлен - продолжаю.' -ForegroundColor Yellow
+            } else {
+                throw 'WebView2 Runtime не найден, а сервер не выложил инсталлятор. Дождитесь, пока сервер скачает его (до 30 минут после обновления), и повторите установку.'
+            }
+        }
     }
 
     $defaultName = [Environment]::MachineName
@@ -261,6 +405,20 @@ mod tests {
         // Evergreen Runtime) и подсказка для 0xC0000135 (STATUS_DLL_NOT_FOUND).
         assert!(text.contains("F3017226-FE2A-4295-8BDF-00C3A9A7E4C5"));
         assert!(text.contains("-1073741515"));
+        // v0.10.0: supplied version and installer come from the server (TV PC
+        // has no internet connection); Runtime presence/version check (HKLM +
+        // HKCU per-user) and component-wise version comparison before player
+        // installation.
+        assert!(text.contains("/api/updates/webview2/info"));
+        assert!(text.contains("/api/updates/webview2\""));
+        assert!(text.contains("HKCU"));
+        assert!(text.contains("Compare-VersionStrings"));
+        assert!(text.contains("Get-Wv2InstalledVersion"));
+        // v0.10.0: silent Runtime installation without elevation (per-user),
+        // exit code 3010 (reboot required) is not an error, post-check via
+        // registry.
+        assert!(text.contains("'/silent', '/install'"));
+        assert!(text.contains("-ne 3010"));
         // v0.9.3: файлы вывода плеера читаются явно как UTF-8 (Get-Content по
         // умолчанию трактует файл как ANSI — кириллица превращалась в mojibake).
         assert!(text.contains("Get-Content -Raw -Encoding UTF8"));

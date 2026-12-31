@@ -56,6 +56,40 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Таймаут скачивания бинарников.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
+// ---------- Хаб WebView2 Runtime (v0.10.0) ----------
+//
+// ТВ-ПК изолированы: интернета нет, только ЛВС до сервера. Плееру для
+// отрисовки нужен Microsoft Edge WebView2 Runtime, на чистом Windows (тем
+// более Server) его может не быть. Сервер хостит официальный оффлайн-инсталлятор
+// Microsoft (Evergreen Standalone Installer, x64) и раздаёт его launcher'у
+// (`GET /api/updates/webview2`, метаданные — `/api/updates/webview2/info`).
+//
+// Версия/размер/хэш — ЗАКРЕПЛЁННЫЕ константы: содержимое fwlink Microsoft
+// может менять без уведомления, поэтому сервер не перегружает установщик
+// «просто так» — перекачка только при смене констант (ключ кэша — сайдкар
+// `<name>.version`) или при потере/повреждении кэша. Скачанный файл проверяется
+// по размеру и SHA-256; не совпало — кэш не обновляется, ошибка в лог (оператор
+// перевыпускает версию с новыми константами).
+//
+// Версия Runtime — из winget-манифеста microsoft/winget-pkgs
+// (Microsoft.EdgeWebView2Runtime, состояние на 2026-12-31). Хэш/размер —
+// эталонный файл, скачанный с fwlink 2026-12-31.
+
+/// Имя инсталлятора WebView2 Runtime в кэше и в Content-Disposition.
+pub const WEBVIEW2_ASSET: &str = "MicrosoftEdgeWebView2RuntimeInstallerX64.exe";
+/// Версия Runtime, которую ставит закреплённый инсталлятор (закреплена).
+pub const WEBVIEW2_VERSION: &str = "159.0.4402.72";
+/// Размер инсталлятора (байт) — проверка загрузки (fwlink, 2026-12-31).
+pub const WEBVIEW2_SIZE: u64 = 295_200_992;
+/// SHA-256 инсталлятора — проверка скачанного файла (fwlink, 2026-12-31).
+pub const WEBVIEW2_SHA256: &str =
+    "3676000d661ef2532b384d985c4e508862f3f7c0426a9e7c66895c28d9f0c8ac";
+/// Официальный fwlink на x64 Evergreen Standalone Installer (документация
+/// Microsoft, используется репозиториями microsoft/microsoft-ui-xaml и др.).
+const WEBVIEW2_URL: &str = "https://go.microsoft.com/fwlink/?linkid=2124701";
+/// Таймаут скачивания инсталлятора (~295 МБ — 300 c плеерных может не хватить).
+const WEBVIEW2_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
+
 /// Код выхода при самообновлении в служебном режиме: WinSW считает ненулевой
 /// выход процесса отказом и через `<onfailure action="restart">` поднимает
 /// службу заново — уже с новым exe.
@@ -280,12 +314,24 @@ fn check_blocking(dir: &Path) -> Result<CachedRelease, String> {
 /// Счётчик уникальных имён временных файлов загрузки.
 static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Скачать файл по URL во временный .part и атомарно переименовать.
+/// Скачать файл по URL во временный .part и атомарно переименовать
+/// (стандартный таймаут, без проверки хэша — бинарники релизов).
+fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
+    download_verified(url, path, size, DOWNLOAD_TIMEOUT, None)
+}
+
+/// Скачать файл с настраиваемым таймаутом и (опционально) проверкой SHA-256.
 ///
 /// Имя .part уникально (pid + счётчик): параллельные проверки (фоновая при
 /// старте и ручной POST /api/update/check) не должны коллизировать одним
 /// временным файлом — иначе проигравший гонку не сможет сделать rename.
-fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
+fn download_verified(
+    url: &str,
+    path: &Path,
+    size: u64,
+    timeout: Duration,
+    sha256: Option<&str>,
+) -> Result<(), String> {
     let seq = DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let part = path.with_file_name(format!(
         "{}.{}.{}.part",
@@ -301,7 +347,7 @@ fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
         let resp = agent
             .get(url)
             .set("User-Agent", "ea-tv-server")
-            .timeout(DOWNLOAD_TIMEOUT)
+            .timeout(timeout)
             .call()
             .map_err(|e| e.to_string())?;
         use std::io::Write;
@@ -322,6 +368,14 @@ fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
         if written != size {
             return Err(format!("размер не совпал: {} из {size}", written));
         }
+        // Хэш — до rename: закреплённый файл обязан совпасть с эталоном
+        // (инсталлятор WebView2 Runtime: fwlink может уехать на новую версию).
+        if let Some(expect) = sha256 {
+            let actual = file_sha256(&part)?;
+            if !actual.eq_ignore_ascii_case(expect) {
+                return Err(format!("SHA-256 не совпал: {actual} (ожидалось {expect})"));
+            }
+        }
         std::fs::rename(&part, path).map_err(|e| e.to_string())?;
         Ok(())
     })();
@@ -329,6 +383,22 @@ fn download(url: &str, path: &Path, size: u64) -> Result<(), String> {
         let _ = std::fs::remove_file(&part);
     }
     result
+}
+
+/// SHA-256 файла (hex, строчными).
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Повтор файловой операции с бэкоффом (0.8.2): антивирус может временно
@@ -1030,6 +1100,127 @@ pub async fn player_file_handler() -> Response {
             .into_response(),
     }
 }
+
+// ---------- WebView2 Runtime: хаб для launcher'а (v0.10.0) ----------
+
+/// URL инсталлятора WebView2 Runtime (с переопределением для тестов).
+fn webview2_url() -> String {
+    std::env::var("EA_TV_WEBVIEW2_URL").unwrap_or_else(|_| WEBVIEW2_URL.to_string())
+}
+
+/// Закэшированный инсталлятор WebView2 Runtime, если он соответствует
+/// закреплённому набору (версия в сайдкаре + размер). Иначе None: раздаём
+/// только проверенный закреплённый файл, устаревший кэш не рекламируем.
+pub fn webview2_asset() -> Option<PathBuf> {
+    let dir = updates_dir()?;
+    let path = dir.join(WEBVIEW2_ASSET);
+    if !path.is_file() {
+        return None;
+    }
+    cache_file_ok(&dir, WEBVIEW2_ASSET, WEBVIEW2_VERSION, WEBVIEW2_SIZE).then_some(path)
+}
+
+/// Метаданные набора WebView2 Runtime для launcher'а.
+#[derive(Serialize)]
+pub struct WebView2Info {
+    /// Версия Runtime, которую ставит закреплённый инсталлятор.
+    pub version: &'static str,
+    /// Размер инсталлятора (байт) — launcher сверяет скачанный файл.
+    pub size: u64,
+    /// Инсталлятор закеширован и проверен (доступен для скачивания).
+    pub ready: bool,
+}
+
+/// Информация о наборе WebView2 Runtime (GET /api/updates/webview2/info).
+pub fn webview2_info() -> WebView2Info {
+    WebView2Info {
+        version: WEBVIEW2_VERSION,
+        size: WEBVIEW2_SIZE,
+        ready: webview2_asset().is_some(),
+    }
+}
+
+/// Докачать инсталлятор WebView2 Runtime, если его нет в кэше (блокирующий
+/// ureq — обёрнут в spawn_blocking). Проверка размера и SHA-256 — внутри
+/// download_verified; при несовпадении кэш не трогаем, ошибка наверх.
+async fn ensure_webview2() -> Result<(), String> {
+    let dir = updates_dir().ok_or("каталог данных не инициализирован")?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+        if cache_file_ok(&dir, WEBVIEW2_ASSET, WEBVIEW2_VERSION, WEBVIEW2_SIZE) {
+            return Ok(());
+        }
+        tracing::info!(
+            "webview2: скачиваю инсталлятор v{WEBVIEW2_VERSION} ({WEBVIEW2_SIZE} байт) с fwlink Microsoft"
+        );
+        download_verified(
+            &webview2_url(),
+            &dir.join(WEBVIEW2_ASSET),
+            WEBVIEW2_SIZE,
+            WEBVIEW2_DOWNLOAD_TIMEOUT,
+            Some(WEBVIEW2_SHA256),
+        )
+        .map_err(|e| format!("скачивание инсталлятора WebView2 Runtime: {e}"))?;
+        // Сайдкар с версией — после успешной загрузки с проверкой. Не удалось
+        // записать: не фатально, следующая проверка просто перекачает файл.
+        let _ = std::fs::write(sidecar_path(&dir, WEBVIEW2_ASSET), WEBVIEW2_VERSION);
+        tracing::info!("webview2: инсталлятор скачан и проверен");
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("внутренняя ошибка: {e}"))?
+}
+
+/// Фоновая задача: инсталлятор WebView2 Runtime в кэше — сразу при старте и
+/// далее раз в 30 минут (перекачка только при смене закреплённых констант или
+/// потере кэша; отдельно от проверки релизов GitHub, чтобы 295 МБ не блокировали
+/// её цикл). Отключается вместе с обновлениями (EA_TV_UPDATE_DISABLE).
+pub fn spawn_webview2_background() {
+    if std::env::var_os("EA_TV_UPDATE_DISABLE").is_some() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = ensure_webview2().await {
+                tracing::error!("webview2: {e}");
+            }
+            tokio::time::sleep(CHECK_INTERVAL).await;
+        }
+    });
+}
+
+/// GET /api/updates/webview2/info — метаданные набора для launcher'а.
+pub async fn webview2_info_handler() -> Json<WebView2Info> {
+    Json(webview2_info())
+}
+
+/// GET /api/updates/webview2 — закешированный инсталлятор WebView2 Runtime
+/// (скачивает launcher на ТВ-ПК, где интернета нет).
+pub async fn webview2_file_handler() -> Response {
+    match webview2_asset() {
+        Some(path) => match std::fs::read(&path) {
+            // Как у плеерного exe: файл читается целиком (~295 МБ в памяти на
+            // время раздачи). Параллельные загрузки редки (launcher запускают
+            // вручную), память сервера это позволяет.
+            Ok(bytes) => Response::builder()
+                .header("Content-Type", "application/octet-stream")
+                .header(
+                    "Content-Disposition",
+                    format!("attachment; filename={WEBVIEW2_ASSET}"),
+                )
+                .header("Cache-Control", "no-store")
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        None => (
+            StatusCode::NOT_FOUND,
+            "инсталлятор WebView2 Runtime ещё не скачан сервером — подождите проверки обновлений (до 30 минут) или смотрите лог сервера",
+        )
+            .into_response(),
+    }
+}
+
 // ---------- Тесты (этап 11) ----------
 
 #[cfg(test)]
@@ -1147,5 +1338,48 @@ mod tests {
         });
         assert!(res.is_ok());
         assert_eq!(attempts, 3);
+    }
+
+    /// SHA-256 файла — проверка загрузки инсталлятора WebView2 Runtime
+    /// (закреплённый хэш обязан совпасть с эталоном с fwlink). Векторы —
+    /// стандартные тест-векторы FIPS 180-4.
+    #[test]
+    fn file_sha256_known_vectors() {
+        let dir = test_dir();
+        let empty = dir.join("sha_empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            file_sha256(&empty).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let abc = dir.join("sha_abc.bin");
+        std::fs::write(&abc, b"abc").unwrap();
+        assert_eq!(
+            file_sha256(&abc).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Блок больше 64 КБ — hasher обязан обработать несколько буферов.
+        let big = dir.join("sha_big.bin");
+        let data = vec![0xABu8; 200 * 1024];
+        std::fs::write(&big, &data).unwrap();
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(&data);
+        assert_eq!(file_sha256(&big).unwrap(), format!("{:x}", hasher.finalize()));
+        std::fs::remove_file(&empty).ok();
+        std::fs::remove_file(&abc).ok();
+        std::fs::remove_file(&big).ok();
+    }
+
+    /// Метаданные WebView2 Runtime для launcher'а: закреплённые версия и
+    /// размер; в свежем тестовом каталоге инсталлятора нет — ready=false.
+    #[test]
+    fn webview2_info_shape() {
+        let _ = test_dir();
+        let info = webview2_info();
+        assert_eq!(info.version, WEBVIEW2_VERSION);
+        assert_eq!(info.size, WEBVIEW2_SIZE);
+        assert!(!info.ready); // инсталлятор в тестовый каталог не клали
+        assert!(webview2_asset().is_none());
     }
 }

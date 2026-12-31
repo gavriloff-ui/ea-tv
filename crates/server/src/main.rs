@@ -159,6 +159,10 @@ async fn main() {
             axum::routing::post(update::rollback_handler),
         )
         .route("/api/updates/player", get(update::player_file_handler))
+        // Хаб WebView2 Runtime для launcher'а (ТВ-ПК без интернета): метаданные
+        // набора (версия/размер/готовность) и сам инсталлятор Microsoft.
+        .route("/api/updates/webview2/info", get(update::webview2_info_handler))
+        .route("/api/updates/webview2", get(update::webview2_file_handler))
         // Launcher установки клиентского плеера (.cmd со встроенным адресом).
         .route("/api/installer", get(installer::handler))
         // Дашборд (статика из бинарника)
@@ -170,6 +174,9 @@ async fn main() {
 
     // Фоновые проверки последнего релиза (GitHub) и кэш бинарников обновлений.
     update::spawn_background();
+    // Хаб WebView2 Runtime: докачать инсталлятор Microsoft, если его нет в кэше
+    // (ТВ-ПК без интернета — сервер раздаёт инсталлятор launcher'у).
+    update::spawn_webview2_background();
     // Этап 11: подтверждение обновления (снятие меток через 30 c живой работы).
     update::spawn_confirm(update_pending);
 
